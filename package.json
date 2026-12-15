@@ -30,7 +30,9 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "test": "bun test",
-    "check": "bun run typecheck && bun run lint && bun test && bun run build"
+    "check": "bun run typecheck && bun run lint && bun test && bun run build",
+    "prepack": "bun run build",
+    "prepublishOnly": "bun run check"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

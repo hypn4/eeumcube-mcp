@@ -407,6 +407,29 @@ describe("EeumCube MCP server registration and contracts", () => {
       });
       expect(inside.isError).not.toBe(true);
 
+      // Valid filename starting with ".." inside allowedDir must NOT be falsely rejected (#4)
+      const dotDotFile = join(tempDir, "..report.png");
+      await writeFile(dotDotFile, new Uint8Array([137, 80, 78, 71]));
+      const dotDotRes = await remote2.mcpClient.callTool({
+        name: "eeumcube_upload_file",
+        arguments: { paths: [dotDotFile] },
+      });
+      expect(dotDotRes.isError).not.toBe(true);
+
+      // Combined paths + files > 5 must be rejected upfront (#5)
+      const overLimit = await remote2.mcpClient.callTool({
+        name: "eeumcube_upload_file",
+        arguments: {
+          paths: [goodPng, goodPng, goodPng],
+          files: [
+            { filename: "1.png", contentBase64: "iVBORw==" },
+            { filename: "2.png", contentBase64: "iVBORw==" },
+            { filename: "3.png", contentBase64: "iVBORw==" },
+          ],
+        },
+      });
+      expect(overLimit.isError).toBe(true);
+
       const dlToDir = await remote2.mcpClient.callTool({
         name: "eeumcube_download_file",
         arguments: { threadId: "th-mcp-1", fileIds: ["fid-dl-1"], outputDir: tempDir },
@@ -416,6 +439,41 @@ describe("EeumCube MCP server registration and contracts", () => {
       expect(saved[0]).toBe(137);
     } finally {
       await remote2.close();
+    }
+  });
+
+  test("eeumcube_auth_login with wait=false does not bind extra.signal or post-completion onProgress (#7)", async () => {
+    const config = resolveConfig();
+    const capturedOpts: { signal: AbortSignal | undefined; onProgress: unknown } = {
+      signal: undefined,
+      onProgress: undefined,
+    };
+    const mock = createMockFetch();
+    const client = new EeumCubeClient({
+      fetchImpl: mock.fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config,
+    });
+    client.startBrowserLogin = async (opts = {}) => {
+      capturedOpts.signal = opts.signal;
+      capturedOpts.onProgress = opts.onProgress;
+      return { state: "pending", message: "Browser opened" };
+    };
+
+    const server = createEeumCubeMcpServer({ client, config, isRemoteHttp: false });
+    const mcpClient = new Client({ name: "login-test", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), mcpClient.connect(ct)]);
+    try {
+      const res = await mcpClient.callTool({
+        name: "eeumcube_auth_login",
+        arguments: { action: "start", wait: false },
+      });
+      expect(res.isError).not.toBe(true);
+      expect(capturedOpts.signal).toBeUndefined();
+      expect(capturedOpts.onProgress).toBeUndefined();
+    } finally {
+      await Promise.all([mcpClient.close(), server.close()]);
     }
   });
 });

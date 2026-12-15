@@ -240,6 +240,7 @@ async function waitForDevToolsPort(
     throw new Error("Timed out waiting for system browser DevTools debugging port.");
   } finally {
     child.stderr?.off("data", onStderr);
+    child.stderr?.resume();
     child.off("exit", onExit);
   }
 }
@@ -435,21 +436,24 @@ export class BrowserLoginManager {
     };
 
     const onExternalAbort = () => abortController.abort();
-    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-
-    const driver = await this.driverFactory(browserPath).catch((err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.status = { state: "failed", startedAt, error: msg };
-      this.activeAbort = null;
-      throw err;
-    });
+    if (options.signal?.aborted) {
+      abortController.abort();
+    } else {
+      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    }
 
     const runLoop = async (): Promise<BrowserLoginStatus> => {
       const startMs = Date.now();
       const timeoutMs = Math.max(1, options.timeoutSeconds) * 1000;
       let lastProgressMs = 0;
+      let driver: BrowserLoginSessionDriver | null = null;
 
       try {
+        driver = await this.driverFactory(browserPath);
+        if (abortController.signal.aborted) {
+          this.status = { state: "cancelled", startedAt, message: "Login cancelled." };
+          return this.getStatus();
+        }
         if (options.anonSidCookie) {
           await driver.setCookie(options.anonSidCookie);
         }
@@ -521,7 +525,7 @@ export class BrowserLoginManager {
         return this.getStatus();
       } finally {
         options.signal?.removeEventListener("abort", onExternalAbort);
-        await driver.close().catch(() => {});
+        await driver?.close().catch(() => {});
         if (this.activeAbort === abortController) {
           this.activeAbort = null;
           this.activePromise = null;

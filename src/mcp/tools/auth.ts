@@ -131,10 +131,14 @@ export function registerAuthTools(
           timeoutSeconds: args.timeoutSeconds,
           transferAnonThreads: args.transferAnonThreads,
           ...(args.browserPath ? { browserPath: args.browserPath } : {}),
-          signal: extra.signal,
-          onProgress: async (elapsed, total, message) => {
-            await emitProgress(extra, elapsed, total, message);
-          },
+          ...(args.wait
+            ? {
+                signal: extra.signal,
+                onProgress: async (elapsed, total, message) => {
+                  await emitProgress(extra, elapsed, total, message);
+                },
+              }
+            : {}),
         });
 
         if (result.state === "failed") {

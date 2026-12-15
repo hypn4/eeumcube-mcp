@@ -204,4 +204,59 @@ describe("BrowserLoginManager", () => {
     expect(cancelled.state).toBe("cancelled");
     expect(closed).toBe(true);
   });
+
+  test("coalesces concurrent start() during driver launch and closes driver if cancelled mid-launch (#6)", async () => {
+    const launchGate = Promise.withResolvers<void>();
+    let spawnCount = 0;
+    let closeCount = 0;
+
+    const slowDriverFactory = async (): Promise<BrowserLoginSessionDriver> => {
+      spawnCount += 1;
+      await launchGate.promise;
+      return {
+        async setCookie() {},
+        async navigate() {},
+        async checkLoginState() {
+          return { loggedIn: false, uid: "", userName: "" };
+        },
+        async getAllCookies() {
+          return [];
+        },
+        async close() {
+          closeCount += 1;
+        },
+      };
+    };
+
+    const mgr = new BrowserLoginManager({
+      driverFactory: slowDriverFactory,
+      pollIntervalMs: 10,
+    });
+
+    const p1 = mgr.start({
+      timeoutSeconds: 10,
+      wait: false,
+      async onComplete() {
+        return { uid: "", userName: "" };
+      },
+    });
+    const p2 = mgr.start({
+      timeoutSeconds: 10,
+      wait: false,
+      async onComplete() {
+        return { uid: "", userName: "" };
+      },
+    });
+
+    const [s1, s2] = await Promise.all([p1, p2]);
+    expect(s1.state).toBe("pending");
+    expect(s2.state).toBe("pending");
+    expect(spawnCount).toBe(1);
+
+    const cancelPromise = mgr.cancel();
+    launchGate.resolve();
+    const cancelled = await cancelPromise;
+    expect(cancelled.state).toBe("cancelled");
+    expect(closeCount).toBe(1);
+  });
 });

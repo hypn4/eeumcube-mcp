@@ -1,10 +1,15 @@
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { EeumCubeClient, UploadFileInput } from "../../client/eeumcube-client.ts";
 import type { RuntimeConfig } from "../../config.ts";
-import { MAX_INLINE_DOWNLOAD_BYTES, MAX_UPLOAD_FILES } from "../../protocol/constants.ts";
+import {
+  isAllowedUploadFilename,
+  MAX_INLINE_DOWNLOAD_BYTES,
+  MAX_UPLOAD_BYTES,
+  MAX_UPLOAD_FILES,
+} from "../../protocol/constants.ts";
 import { errorToolResult, okToolResult } from "../schemas.ts";
 
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
@@ -62,7 +67,7 @@ async function resolveGuardedPath(
       : await canonicalizePathWithMissingTail(resolvedTarget);
 
     const rel = relative(canonicalRoot, canonicalTarget);
-    if (rel.startsWith("..") || rel.includes("/../") || rel === "..") {
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
       throw new Error(`Path "${targetPath}" escapes configured --allowed-dir root.`);
     }
     return canonicalTarget;
@@ -123,6 +128,16 @@ export function registerFileTools(
     },
     async (args) => {
       try {
+        const totalCount = (args.paths?.length ?? 0) + (args.files?.length ?? 0);
+        if (totalCount === 0) {
+          throw new Error("Provide at least one local path or inline base64 file.");
+        }
+        if (totalCount > MAX_UPLOAD_FILES) {
+          throw new Error(
+            `Maximum ${MAX_UPLOAD_FILES} files per upload batch (received ${totalCount}).`,
+          );
+        }
+
         const inputs: UploadFileInput[] = [];
 
         for (const rawPath of args.paths ?? []) {
@@ -131,12 +146,23 @@ export function registerFileTools(
             ...(config.allowedDir ? { allowedDir: config.allowedDir } : {}),
             mustExist: true,
           });
+          const filename = basename(safePath);
+          if (!isAllowedUploadFilename(filename)) {
+            throw new Error(
+              `Unsupported file extension for "${filename}". Allowed: png, jpg, jpeg, webp, bmp, tif, tiff, pdf, doc, docx, ppt, pptx, xls, xlsx, csv, tsv, hwp, hwpx.`,
+            );
+          }
           const fileStat = await stat(safePath);
           if (!fileStat.isFile()) {
             throw new Error(`Path "${rawPath}" is not a regular file.`);
           }
+          if (fileStat.size > MAX_UPLOAD_BYTES) {
+            throw new Error(
+              `File "${filename}" (${fileStat.size} bytes) exceeds maximum allowed size of 100 MiB.`,
+            );
+          }
           const buf = await readFile(safePath);
-          inputs.push({ filename: basename(safePath), data: new Uint8Array(buf) });
+          inputs.push({ filename, data: new Uint8Array(buf) });
         }
 
         for (const inline of args.files ?? []) {
