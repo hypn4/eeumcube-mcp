@@ -4,13 +4,23 @@
   "description": "Model Context Protocol (MCP) server for Daum EeumCube (AURORA_CHAT) with direct HTTP/SSE streaming, in-MCP & CLI Kakao login, thread management, file attachments, and realtime trends.",
   "type": "module",
   "license": "MIT",
+  "author": "hypn4",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hypn4/eeumcube-mcp.git"
+  },
+  "homepage": "https://github.com/hypn4/eeumcube-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/hypn4/eeumcube-mcp/issues"
+  },
   "bin": {
     "eeumcube-mcp": "./dist/index.js"
   },
   "files": [
     "dist",
     "README.md",
-    "README.ko.md"
+    "README.ko.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22.0.0"

@@ -1,8 +1,8 @@
 # eeumcube-mcp
 
-[English](README.md) | 한국어
+[English](README.md) | 한국어 | [npm](https://www.npmjs.com/package/eeumcube-mcp)
 
-<img src="assets/scuba-cat.gif" width="240" alt="scubaaa cat">
+<img src="https://raw.githubusercontent.com/hypn4/eeumcube-mcp/main/assets/scuba-cat.gif" width="240" alt="scubaaa cat">
 
 모두의 AI([다음 이음큐브](https://eeumcube.daum.net)) 출시 기념으로 그냥 만든 MCP 서버입니다.
 
