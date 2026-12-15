@@ -176,16 +176,31 @@ class MinimalCdpSocket {
     return promise;
   }
 
-  send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T> {
+  send<T = Record<string, unknown>>(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 5_000,
+  ): Promise<T> {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     if (this.ws.readyState !== WebSocket.OPEN) {
       reject(new Error(`CDP socket is not open when sending ${method}`));
       return promise;
     }
     const id = this.nextId++;
+    const timer = setTimeout(() => {
+      if (this.pending.delete(id)) {
+        reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
     this.pending.set(id, {
-      resolve: (v) => resolve(v as T),
-      reject,
+      resolve: (v) => {
+        clearTimeout(timer);
+        resolve(v as T);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
     });
     this.ws.send(JSON.stringify({ id, method, ...(params ? { params } : {}) }));
     return promise;
@@ -387,6 +402,10 @@ export class BrowserLoginManager {
   private status: BrowserLoginStatus = { state: "idle" };
   private activeAbort: AbortController | null = null;
   private activePromise: Promise<BrowserLoginStatus> | null = null;
+  private activeDriver: BrowserLoginSessionDriver | null = null;
+  private readonly progressListeners = new Set<
+    NonNullable<StartBrowserLoginOptions["onProgress"]>
+  >();
 
   constructor(
     options: {
@@ -404,12 +423,60 @@ export class BrowserLoginManager {
     return { ...this.status };
   }
 
+  private raceWithAbortAndTimeout<T>(
+    op: Promise<T>,
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<T> {
+    if (signal.aborted) {
+      return Promise.reject(new Error("Login aborted"));
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Login aborted"));
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        reject(new Error("Login poll step timed out"));
+      },
+      Math.max(1, timeoutMs),
+    );
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    op.then(
+      (value) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+    return promise;
+  }
+
   async start(options: StartBrowserLoginOptions): Promise<BrowserLoginStatus> {
     if (this.status.state === "pending" && this.activePromise) {
-      if (options.wait) {
-        return this.activePromise;
+      if (!options.wait) {
+        return this.getStatus();
       }
-      return this.getStatus();
+      const listener = options.onProgress;
+      if (listener) this.progressListeners.add(listener);
+      const joinAbort = () => {
+        this.activeAbort?.abort();
+      };
+      options.signal?.addEventListener("abort", joinAbort, { once: true });
+      try {
+        return await this.activePromise;
+      } finally {
+        if (listener) this.progressListeners.delete(listener);
+        options.signal?.removeEventListener("abort", joinAbort);
+      }
     }
 
     const browserPath =
@@ -442,6 +509,10 @@ export class BrowserLoginManager {
       options.signal?.addEventListener("abort", onExternalAbort, { once: true });
     }
 
+    if (options.onProgress) {
+      this.progressListeners.add(options.onProgress);
+    }
+
     const runLoop = async (): Promise<BrowserLoginStatus> => {
       const startMs = Date.now();
       const timeoutMs = Math.max(1, options.timeoutSeconds) * 1000;
@@ -450,14 +521,23 @@ export class BrowserLoginManager {
 
       try {
         driver = await this.driverFactory(browserPath);
+        this.activeDriver = driver;
         if (abortController.signal.aborted) {
           this.status = { state: "cancelled", startedAt, message: "Login cancelled." };
           return this.getStatus();
         }
         if (options.anonSidCookie) {
-          await driver.setCookie(options.anonSidCookie);
+          await this.raceWithAbortAndTimeout(
+            driver.setCookie(options.anonSidCookie),
+            abortController.signal,
+            timeoutMs,
+          );
         }
-        await driver.navigate(DAUM_LOGIN_OAUTH_URL);
+        await this.raceWithAbortAndTimeout(
+          driver.navigate(DAUM_LOGIN_OAUTH_URL),
+          abortController.signal,
+          timeoutMs,
+        );
 
         while (Date.now() - startMs < timeoutMs) {
           if (abortController.signal.aborted) {
@@ -465,14 +545,26 @@ export class BrowserLoginManager {
             return this.getStatus();
           }
 
-          const check = await driver.checkLoginState().catch((err: unknown) => {
+          const remainingMs = timeoutMs - (Date.now() - startMs);
+          if (remainingMs <= 0) break;
+
+          const check = await this.raceWithAbortAndTimeout(
+            driver.checkLoginState(),
+            abortController.signal,
+            Math.min(remainingMs, 5_000),
+          ).catch((err: unknown) => {
+            if (abortController.signal.aborted) throw err;
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.includes("closed")) throw err;
             return { loggedIn: false, uid: "", userName: "" };
           });
 
           if (check.loggedIn) {
-            const rawCookies = await driver.getAllCookies();
+            const rawCookies = await this.raceWithAbortAndTimeout(
+              driver.getAllCookies(),
+              abortController.signal,
+              Math.max(1_000, timeoutMs - (Date.now() - startMs)),
+            );
             const cookies = filterDaumSessionCookies(rawCookies);
             const completed = await options.onComplete({
               cookies,
@@ -493,17 +585,28 @@ export class BrowserLoginManager {
           }
 
           const now = Date.now();
-          if (options.onProgress && now - lastProgressMs >= this.progressIntervalMs) {
+          if (this.progressListeners.size > 0 && now - lastProgressMs >= this.progressIntervalMs) {
             lastProgressMs = now;
             const elapsedSec = Math.floor((now - startMs) / 1000);
-            await options.onProgress(
-              elapsedSec,
-              options.timeoutSeconds,
-              "Waiting for Kakao/Daum login completion in browser...",
-            );
+            for (const listener of [...this.progressListeners]) {
+              await Promise.resolve(
+                listener(
+                  elapsedSec,
+                  options.timeoutSeconds,
+                  "Waiting for Kakao/Daum login completion in browser...",
+                ),
+              ).catch(() => {});
+            }
           }
 
-          await delay(this.pollIntervalMs);
+          await delay(this.pollIntervalMs, undefined, { signal: abortController.signal }).catch(
+            () => {},
+          );
+        }
+
+        if (abortController.signal.aborted) {
+          this.status = { state: "cancelled", startedAt, message: "Login cancelled." };
+          return this.getStatus();
         }
 
         this.status = {
@@ -525,10 +628,17 @@ export class BrowserLoginManager {
         return this.getStatus();
       } finally {
         options.signal?.removeEventListener("abort", onExternalAbort);
+        if (options.onProgress) {
+          this.progressListeners.delete(options.onProgress);
+        }
+        if (this.activeDriver === driver) {
+          this.activeDriver = null;
+        }
         await driver?.close().catch(() => {});
         if (this.activeAbort === abortController) {
           this.activeAbort = null;
           this.activePromise = null;
+          this.progressListeners.clear();
         }
       }
     };
@@ -550,6 +660,7 @@ export class BrowserLoginManager {
       return this.getStatus();
     }
     this.activeAbort.abort();
+    await this.activeDriver?.close().catch(() => {});
     if (this.activePromise) {
       await this.activePromise.catch(() => {});
     }

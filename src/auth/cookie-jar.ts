@@ -35,8 +35,24 @@ function pathMatches(requestPath: string, cookiePath: string): boolean {
   return false;
 }
 
-function cookieKey(c: Pick<StoredCookie, "name" | "domain" | "path">): string {
-  return `${c.name}\0${c.domain.toLowerCase()}\0${c.path}`;
+function normalizeCookieDomain(rawDomain: string, hostOnly: boolean): string {
+  const lowered = rawDomain.trim().toLowerCase();
+  const bare = lowered.replace(/^\.+/, "");
+  return hostOnly ? bare : `.${bare}`;
+}
+
+function isValidSetCookieDomain(requestHostname: string, attrDomain: string): boolean {
+  const host = requestHostname.trim().toLowerCase();
+  const bare = attrDomain.trim().toLowerCase().replace(/^\.+/, "");
+  if (!bare || bare.endsWith(".")) return false;
+  if (host === bare) return true;
+  // Reject bare single-label TLDs like "net" or "com" for subdomain scoping
+  if (!bare.includes(".")) return false;
+  return host.endsWith(`.${bare}`);
+}
+
+function cookieKey(c: Pick<StoredCookie, "name" | "domain" | "path" | "hostOnly">): string {
+  return `${c.name}\0${normalizeCookieDomain(c.domain, c.hostOnly)}\0${c.path}`;
 }
 
 export function parseSetCookieHeader(
@@ -72,8 +88,10 @@ export function parseSetCookieHeader(
     const attrValue = idx >= 0 ? attr.slice(idx + 1).trim() : "";
 
     if (attrName === "domain" && attrValue) {
-      const normalized = attrValue.toLowerCase();
-      domain = normalized.startsWith(".") ? normalized : `.${normalized}`;
+      if (!isValidSetCookieDomain(parsedUrl.hostname, attrValue)) {
+        return null;
+      }
+      domain = normalizeCookieDomain(attrValue, false);
       hostOnly = false;
     } else if (attrName === "path" && attrValue) {
       path = normalizePath(attrValue);
@@ -119,17 +137,25 @@ export class CookieJar {
 
   constructor(initial: readonly StoredCookie[] = []) {
     for (const cookie of initial) {
-      this.cookies.set(cookieKey(cookie), { ...cookie });
+      const normalized: StoredCookie = {
+        ...cookie,
+        domain: normalizeCookieDomain(cookie.domain, cookie.hostOnly),
+      };
+      this.cookies.set(cookieKey(normalized), normalized);
     }
   }
 
   setCookie(cookie: StoredCookie, nowMs = Date.now()): void {
-    const key = cookieKey(cookie);
-    if (cookie.expiresAtMs !== undefined && cookie.expiresAtMs <= nowMs) {
+    const normalized: StoredCookie = {
+      ...cookie,
+      domain: normalizeCookieDomain(cookie.domain, cookie.hostOnly),
+    };
+    const key = cookieKey(normalized);
+    if (normalized.expiresAtMs !== undefined && normalized.expiresAtMs <= nowMs) {
       this.cookies.delete(key);
       return;
     }
-    this.cookies.set(key, { ...cookie });
+    this.cookies.set(key, normalized);
   }
 
   setCookies(cookies: readonly StoredCookie[], nowMs = Date.now()): void {

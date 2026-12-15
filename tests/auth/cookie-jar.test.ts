@@ -63,4 +63,38 @@ describe("CookieJar", () => {
     expect(jar.getCookieHeader("https://eeumcube.daum.net/", 500)).toBe("short=v1");
     expect(jar.getCookieHeader("https://eeumcube.daum.net/", 1_500)).toBe("");
   });
+
+  test("rejects cross-domain and TLD Set-Cookie Domain attributes and normalizes leading dots to prevent duplicates (#5)", () => {
+    const jar = new CookieJar();
+    jar.setFromSetCookieHeaders(
+      [
+        "evil=1; Domain=evil.com; Path=/",
+        "tld=1; Domain=net; Path=/",
+        "legit=1; Domain=daum.net; Path=/",
+      ],
+      "https://eeumcube.daum.net/moai?w=ai",
+    );
+
+    expect(jar.getCookie("evil", "https://evil.com/")).toBeUndefined();
+    expect(jar.getCookie("tld", "https://eeumcube.daum.net/")).toBeUndefined();
+    expect(jar.getCookie("legit", "https://eeumcube.daum.net/")?.value).toBe("1");
+
+    // Importing non-hostOnly cookie without leading dot and updating via Set-Cookie with leading dot must NOT duplicate
+    jar.setCookie({
+      name: "PROF",
+      value: "old",
+      domain: "daum.net",
+      path: "/",
+      hostOnly: false,
+      secure: true,
+      httpOnly: true,
+    });
+    jar.setFromSetCookieHeaders(
+      ["PROF=new; Domain=.daum.net; Path=/; Secure; HttpOnly"],
+      "https://eeumcube.daum.net/moai?w=ai",
+    );
+    const hdr = jar.getCookieHeader("https://eeumcube.daum.net/ai/moai/threads");
+    expect(hdr.match(/PROF=/g)?.length).toBe(1);
+    expect(hdr).toContain("PROF=new");
+  });
 });

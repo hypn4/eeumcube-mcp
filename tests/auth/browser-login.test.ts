@@ -259,4 +259,93 @@ describe("BrowserLoginManager", () => {
     expect(cancelled.state).toBe("cancelled");
     expect(closeCount).toBe(1);
   });
+
+  test("does not hang on cancel() when checkLoginState() stalls and forwards progress to wait=true joiner (#2)", async () => {
+    const checkStarted = Promise.withResolvers<void>();
+    const neverResolves = new Promise<{ loggedIn: boolean; uid: string; userName: string }>(
+      () => {},
+    );
+    let closed = false;
+
+    const stallingDriver: BrowserLoginSessionDriver = {
+      async setCookie() {},
+      async navigate() {},
+      async checkLoginState() {
+        checkStarted.resolve();
+        return neverResolves;
+      },
+      async getAllCookies() {
+        return [];
+      },
+      async close() {
+        closed = true;
+      },
+    };
+
+    const mgr = new BrowserLoginManager({
+      driverFactory: async () => stallingDriver,
+      pollIntervalMs: 10,
+      progressIntervalMs: 10,
+    });
+
+    await mgr.start({
+      timeoutSeconds: 10,
+      wait: false,
+      async onComplete() {
+        return { uid: "", userName: "" };
+      },
+    });
+    await checkStarted.promise;
+
+    // cancel() must resolve promptly even while checkLoginState() never settles
+    const cancelled = await Promise.race([
+      mgr.cancel(),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("cancel hung")), 500)),
+    ]);
+    expect(cancelled.state).toBe("cancelled");
+    expect(closed).toBe(true);
+
+    // Second start(wait=true) joining a pending wait=false login receives onProgress ticks
+    let polls = 0;
+    const mgr2 = new BrowserLoginManager({
+      driverFactory: async () => ({
+        async setCookie() {},
+        async navigate() {},
+        async checkLoginState() {
+          polls += 1;
+          if (polls >= 3) return { loggedIn: true, uid: "U2", userName: "joiner" };
+          return { loggedIn: false, uid: "", userName: "" };
+        },
+        async getAllCookies() {
+          return [];
+        },
+        async close() {},
+      }),
+      pollIntervalMs: 15,
+      progressIntervalMs: 10,
+    });
+
+    const pBg = mgr2.start({
+      timeoutSeconds: 10,
+      wait: false,
+      async onComplete(r) {
+        return { uid: r.uid, userName: r.userName };
+      },
+    });
+    await pBg;
+
+    const joinerProgress: string[] = [];
+    const joined = await mgr2.start({
+      timeoutSeconds: 10,
+      wait: true,
+      onProgress: (_e, _t, msg) => {
+        joinerProgress.push(msg);
+      },
+      async onComplete(r) {
+        return { uid: r.uid, userName: r.userName };
+      },
+    });
+    expect(joined.state).toBe("completed");
+    expect(joinerProgress.length).toBeGreaterThan(0);
+  });
 });
