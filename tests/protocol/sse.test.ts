@@ -59,6 +59,21 @@ describe("incremental SSE frame parser", () => {
     expect(frames[0]?.data).not.toContain("\uFFFD");
   });
 
+  test("enforces maxFrameBytes using real UTF-8 byte length rather than UTF-16 code units (#12)", async () => {
+    // 10 Hangul chars = 10 UTF-16 units but 30 UTF-8 bytes (+ "data: " = 36 UTF-8 bytes)
+    const payload = new TextEncoder().encode("data: 가나다라마바사아자차\n\n");
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    });
+    // Cap at 25 bytes: UTF-16 length (18) would wrongly pass, UTF-8 byte length (36) must reject
+    await expect(parseSseFrames(stream, () => {}, { maxFrameBytes: 25 })).rejects.toThrow(
+      /maximum frame size/i,
+    );
+  });
+
   test("stops immediately when callback returns false", async () => {
     const raw = "event: a\ndata: 1\n\nevent: b\ndata: 2\n\nevent: c\ndata: 3\n\n";
     const seen: string[] = [];

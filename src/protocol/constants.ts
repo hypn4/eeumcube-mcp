@@ -107,6 +107,7 @@ export const KNOWN_ERROR_CODES: Readonly<Record<string, true>> = {
   no_anon_session: true,
   maintenance: true,
   service_unavailable: true,
+  not_found: true,
 };
 
 export const ACTIVITY_LABELS: Readonly<Record<string, string>> = {

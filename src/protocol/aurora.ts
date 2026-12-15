@@ -28,7 +28,7 @@ export interface AuroraComponent {
   code?: string;
   language?: string;
   latex?: string;
-  images?: Array<{ alt?: string; url?: string }>;
+  images?: Array<{ alt?: string; url?: string; caption?: string; link?: string }>;
   description?: string;
   fields?: Array<{ label?: string; value?: string }>;
   query?: string;
@@ -152,6 +152,14 @@ export function createAuroraReducer(): AuroraReducer {
     apply(envelope: AuroraEnvelope | undefined): AuroraDocument | null {
       if (!envelope) return null;
 
+      if (envelope.reset) {
+        root = undefined;
+        components = null;
+        sources = {};
+        cursor = -1;
+        if (!envelope.document) return null;
+      }
+
       if (envelope.document) {
         root = envelope.document.root;
         components = [...(envelope.document.components ?? [])];
@@ -209,15 +217,18 @@ export function extractSources(
   components: AuroraComponent[],
   sourcesMap?: Record<string, AuroraSource>,
 ): ExtractedSource[] {
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenUrls = new Set<string>();
   const out: ExtractedSource[] = [];
 
   const push = (raw: AuroraSource, fallbackId?: string) => {
     const normalized = normalizeSource(raw, fallbackId);
     if (!normalized) return;
-    const dedupeKey = normalized.id ?? normalized.url;
-    if (!dedupeKey || seen.has(dedupeKey)) return;
-    seen.add(dedupeKey);
+    if (!normalized.id && !normalized.url) return;
+    if (normalized.id && seenIds.has(normalized.id)) return;
+    if (normalized.url && seenUrls.has(normalized.url)) return;
+    if (normalized.id) seenIds.add(normalized.id);
+    if (normalized.url) seenUrls.add(normalized.url);
     out.push(normalized);
   };
 
@@ -264,6 +275,149 @@ function escapeTableCell(value: unknown): string {
     .replace(/\|/g, "\\|")
     .replace(/\r?\n/g, " ")
     .trim();
+}
+
+function escapeMarkdownBrackets(text: string): string {
+  return text.replace(/([[\]])/g, "\\$1");
+}
+
+function formatNumber(n: number): string {
+  return Number.isInteger(n) ? n.toLocaleString("en-US") : String(n);
+}
+
+const HEADING_PREFIX_BY_VARIANT: Readonly<Record<string, string>> = {
+  h1: "#",
+  h2: "##",
+  h3: "###",
+  h4: "####",
+  h5: "#####",
+  h6: "######",
+};
+
+const WIDGET_META_KEYS: Readonly<Record<string, true>> = {
+  id: true,
+  component: true,
+  pending: true,
+  title: true,
+  variant: true,
+  children: true,
+  blocks: true,
+  sources: true,
+  sourceIds: true,
+};
+
+function renderWeatherWidget(comp: AuroraComponent): string {
+  const location = typeof comp.location === "string" ? comp.location.trim() : "";
+  const header = location ? `### 날씨 · ${location}` : "### 날씨";
+  const parts: string[] = [];
+
+  if (typeof comp.temperature === "number") parts.push(`기온 ${comp.temperature}°C`);
+  if (typeof comp.feelsLike === "number") parts.push(`체감 ${comp.feelsLike}°C`);
+  if (typeof comp.condition === "string" && comp.condition.trim()) {
+    parts.push(`상태 ${comp.condition.trim()}`);
+  }
+  if (typeof comp.humidity === "number") parts.push(`습도 ${comp.humidity}%`);
+  if (typeof comp.windSpeed === "number") {
+    const dir =
+      typeof comp.windDirection === "string" && comp.windDirection ? ` ${comp.windDirection}` : "";
+    parts.push(`바람 ${comp.windSpeed}m/s${dir}`);
+  }
+  if (typeof comp.uvIndex === "number") parts.push(`자외선 ${comp.uvIndex}`);
+
+  const lines: string[] = [header];
+  if (parts.length > 0) lines.push(parts.join(" · "));
+
+  const airQuality = comp.airQuality as
+    | { items?: Array<{ kind?: string; value?: number; grade?: string }> }
+    | undefined;
+  if (Array.isArray(airQuality?.items) && airQuality.items.length > 0) {
+    const aqParts = airQuality.items
+      .filter((item) => item.kind && item.value !== undefined)
+      .map((item) => {
+        const label =
+          item.kind === "pm10"
+            ? "PM10"
+            : item.kind === "pm25"
+              ? "PM2.5"
+              : String(item.kind).toUpperCase();
+        return `${label} ${item.value}${item.grade ? ` (${item.grade})` : ""}`;
+      });
+    if (aqParts.length > 0) lines.push(`대기질: ${aqParts.join(", ")}`);
+  }
+
+  return lines.join("\n");
+}
+
+function renderFinanceWidget(comp: AuroraComponent): string {
+  const name = typeof comp.name === "string" ? comp.name.trim() : "";
+  const code = typeof comp.code === "string" ? comp.code.trim() : "";
+  const market = typeof comp.market === "string" ? comp.market.trim() : "";
+  const meta = [code, market].filter(Boolean).join(" · ");
+  const header = name
+    ? `### ${name}${meta ? ` (${meta})` : ""}`
+    : meta
+      ? `### 시세 (${meta})`
+      : "### 금융 시세";
+
+  const lines: string[] = [header];
+  const unit = typeof comp.unit === "string" ? comp.unit : "";
+  const priceParts: string[] = [];
+
+  if (typeof comp.price === "number") {
+    priceParts.push(`**${formatNumber(comp.price)}${unit}**`);
+  }
+  if (typeof comp.change === "number" || typeof comp.changeRate === "number") {
+    const delta =
+      typeof comp.change === "number"
+        ? `${comp.change > 0 ? "+" : ""}${formatNumber(comp.change)}${unit}`
+        : "";
+    const rate =
+      typeof comp.changeRate === "number"
+        ? `${comp.changeRate > 0 ? "+" : ""}${comp.changeRate}%`
+        : "";
+    priceParts.push([delta, rate ? `(${rate})` : ""].filter(Boolean).join(" "));
+  }
+  if (priceParts.length > 0) lines.push(priceParts.join(" · "));
+
+  const subParts: string[] = [];
+  if (typeof comp.observedAt === "string" && comp.observedAt.trim()) {
+    subParts.push(comp.observedAt.trim());
+  }
+  if (typeof comp.basis === "string" && comp.basis.trim()) {
+    subParts.push(comp.basis.trim());
+  }
+  const sourceName = typeof comp.source === "string" ? comp.source.trim() : "";
+  const sourceUrl =
+    typeof comp.sourceUrl === "string" && comp.sourceUrl.trim()
+      ? comp.sourceUrl.trim()
+      : typeof comp.url === "string" && comp.url.trim()
+        ? comp.url.trim()
+        : "";
+  if (sourceUrl) {
+    subParts.push(`[${sourceName || sourceUrl}](${sourceUrl})`);
+  } else if (sourceName) {
+    subParts.push(sourceName);
+  }
+  if (subParts.length > 0) lines.push(subParts.join(" · "));
+
+  return lines.join("\n");
+}
+
+function renderUnknownWidgetFallback(comp: AuroraComponent): string {
+  const entries: string[] = [];
+  for (const [key, val] of Object.entries(comp)) {
+    if (Object.hasOwn(WIDGET_META_KEYS, key)) continue;
+    if (typeof val === "string" && val.trim()) {
+      entries.push(`- ${key}: ${val.trim()}`);
+    } else if (typeof val === "number" && Number.isFinite(val)) {
+      entries.push(`- ${key}: ${val}`);
+    } else if (typeof val === "boolean") {
+      entries.push(`- ${key}: ${val}`);
+    }
+  }
+  if (entries.length === 0) return "";
+  const heading = comp.title?.trim() ? `### ${comp.title.trim()}` : `### [${comp.component}]`;
+  return `${heading}\n${entries.join("\n")}`;
 }
 
 function renderComponentNode(
@@ -317,18 +471,25 @@ function renderComponentNode(
     case "List":
       return withHeading(comp.title, renderNested());
 
-    case "Text":
+    case "Text": {
+      const text = typeof comp.text === "string" ? comp.text.trim() : "";
+      const headingPrefix =
+        typeof comp.variant === "string"
+          ? HEADING_PREFIX_BY_VARIANT[comp.variant.toLowerCase()]
+          : undefined;
+      if (headingPrefix && text) {
+        return withHeading(comp.title, `${headingPrefix} ${text}`);
+      }
       return withHeading(comp.title, typeof comp.text === "string" ? comp.text : "");
+    }
 
     case "TextList": {
-      const lines = (comp.items ?? [])
-        .map((item, idx) => {
-          const text = typeof item === "string" ? item : (item?.text ?? "");
-          const clean = text.trim();
-          if (!clean) return "";
-          return comp.ordered ? `${idx + 1}. ${clean}` : `- ${clean}`;
-        })
+      const cleaned = (comp.items ?? [])
+        .map((item) => (typeof item === "string" ? item : (item?.text ?? "")).trim())
         .filter(Boolean);
+      const lines = cleaned.map((clean, idx) =>
+        comp.ordered ? `${idx + 1}. ${clean}` : `- ${clean}`,
+      );
       return withHeading(comp.title, lines.join("\n"));
     }
 
@@ -347,7 +508,10 @@ function renderComponentNode(
     case "Code": {
       const lang = typeof comp.language === "string" ? comp.language.trim() : "";
       const code = typeof comp.code === "string" ? comp.code : "";
-      return withHeading(comp.title, `\`\`\`${lang}\n${code}\n\`\`\``);
+      const backtickRuns = code.match(/`+/g) ?? [];
+      const maxRun = backtickRuns.reduce((max, run) => Math.max(max, run.length), 0);
+      const fence = "`".repeat(Math.max(3, maxRun + 1));
+      return withHeading(comp.title, `${fence}${lang}\n${code}\n${fence}`);
     }
 
     case "Math": {
@@ -358,7 +522,13 @@ function renderComponentNode(
     case "Image": {
       const lines = (comp.images ?? [])
         .filter((img) => img.url || img.alt)
-        .map((img) => (img.url ? `![${img.alt ?? ""}](${img.url})` : (img.alt ?? "")));
+        .map((img) => {
+          const safeAlt = escapeMarkdownBrackets(img.alt ?? "");
+          const imgMd = img.url ? `![${safeAlt}](${img.url})` : safeAlt;
+          const linked = img.link && img.url ? `[${imgMd}](${img.link})` : imgMd;
+          const caption = img.caption?.trim();
+          return caption && caption !== img.alt?.trim() ? `${linked}\n*${caption}*` : linked;
+        });
       return withHeading(comp.title, lines.join("\n"));
     }
 
@@ -383,6 +553,12 @@ function renderComponentNode(
       return `[File] ${name}${sizeStr}${idStr}`;
     }
 
+    case "Weather":
+      return renderWeatherWidget(comp);
+
+    case "Finance":
+      return renderFinanceWidget(comp);
+
     case "Chart":
       return comp.title?.trim() ? `[Chart] ${comp.title.trim()}` : "";
 
@@ -390,7 +566,9 @@ function renderComponentNode(
       if (typeof comp.text === "string" && comp.text.trim()) {
         return withHeading(comp.title, comp.text);
       }
-      return renderNested();
+      const nested = renderNested();
+      if (nested) return nested;
+      return renderUnknownWidgetFallback(comp);
     }
   }
 }

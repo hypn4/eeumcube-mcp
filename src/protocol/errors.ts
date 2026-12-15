@@ -24,6 +24,7 @@ export type EeumCubeErrorCode =
   | "no_anon_session"
   | "maintenance"
   | "service_unavailable"
+  | "not_found"
   | "validation"
   | "stream_interrupted"
   | "session_drifted"
@@ -131,6 +132,8 @@ export function classifyHttpError(
     code = knownCode;
   } else if (status === 403) {
     code = "guard_forbidden";
+  } else if (status === 404) {
+    code = "not_found";
   } else if (status === 429) {
     code = "rate_limited";
   } else if (status === 422) {
@@ -198,6 +201,8 @@ export function remediationForError(
       return "Maximum pinned threads reached. Unpin an existing thread before pinning another.";
     case "thread_quota_exceeded":
       return "Thread quota reached. Delete older threads via eeumcube_delete_thread.";
+    case "not_found":
+      return "Requested resource was not found. Verify the threadId, shareId, or fileId via eeumcube_list_threads.";
     default:
       return "Inspect the error code and retry or check session health with eeumcube_auth_status.";
   }

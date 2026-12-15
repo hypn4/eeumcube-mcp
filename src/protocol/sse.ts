@@ -98,7 +98,7 @@ export async function parseSseFrames(
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > maxFrameBytes) {
+      if (Buffer.byteLength(buffer, "utf8") > maxFrameBytes) {
         throw new Error(`SSE buffer exceeded maximum frame size (${maxFrameBytes} bytes)`);
       }
 

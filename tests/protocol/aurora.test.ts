@@ -164,6 +164,154 @@ describe("Aurora Markdown renderer and extractors", () => {
     expect(rendered.sources[1]?.docId).toBe("orig-2");
   });
 
+  test("resets reducer state on envelope.reset=true (#1b)", () => {
+    const reducer = createAuroraReducer();
+    reducer.apply({
+      kind: "checkpoint",
+      cursor: 5,
+      document: {
+        root: "root",
+        components: [{ id: "root", component: "Text", text: "old" }],
+        sources: { "1": { title: "Old", url: "https://old.example.com" } },
+      },
+    });
+    expect(reducer.current()?.components).toHaveLength(1);
+
+    const afterBareReset = reducer.apply({ reset: true });
+    expect(afterBareReset).toBeNull();
+    expect(reducer.current()).toBeNull();
+  });
+
+  test("deduplicates identical source URLs across sourcesMap and inline component sources (#10)", () => {
+    const rendered = renderAuroraDocument({
+      root: "root",
+      components: [
+        {
+          id: "root",
+          component: "Text",
+          text: "body",
+          sources: [{ title: "Same Article", url: "https://news.example.com/1" }],
+        },
+      ],
+      sources: {
+        "1": { title: "Same Article", url: "https://news.example.com/1" },
+      },
+    });
+    expect(rendered.sources).toHaveLength(1);
+    expect(rendered.sources[0]?.id).toBe("1");
+  });
+
+  test("uses longer backtick fence when Code contains triple backticks and numbers TextList sequentially skipping blanks (#11)", () => {
+    const rendered = renderAuroraDocument({
+      root: "root",
+      components: [
+        { id: "root", component: "Column", children: ["c1", "l1"] },
+        { id: "c1", component: "Code", language: "md", code: "```ts\nconst a = 1;\n```" },
+        {
+          id: "l1",
+          component: "TextList",
+          ordered: true,
+          items: ["첫째", "   ", { text: "둘째" }],
+        },
+      ],
+    });
+    expect(rendered.markdown).toContain("````md\n```ts\nconst a = 1;\n```\n````");
+    expect(rendered.markdown).toContain("1. 첫째\n2. 둘째");
+  });
+
+  test("renders Text heading variants (h1-h6), escapes Image brackets, and preserves Image link/caption (#3, #4)", () => {
+    const rendered = renderAuroraDocument({
+      root: "root",
+      components: [
+        { id: "root", component: "Column", children: ["h2", "h3", "img"] },
+        { id: "h2", component: "Text", text: "주요 요약", variant: "h2" },
+        { id: "h3", component: "Text", text: "현재 시세", variant: "h3" },
+        {
+          id: "img",
+          component: "Image",
+          title: "관련 이미지",
+          images: [
+            {
+              alt: "삼전닉스 분석 [주식R]",
+              caption: "한국경제TV · 삼전닉스 분석",
+              link: "https://v.daum.net/v/123",
+              url: "https://search4.kakaocdn.net/a.jpg",
+            },
+          ],
+        },
+      ],
+    });
+    expect(rendered.markdown).toContain("## 주요 요약");
+    expect(rendered.markdown).toContain("### 현재 시세");
+    expect(rendered.markdown).toContain(
+      "[![삼전닉스 분석 \\[주식R\\]](https://search4.kakaocdn.net/a.jpg)](https://v.daum.net/v/123)",
+    );
+    expect(rendered.markdown).toContain("한국경제TV · 삼전닉스 분석");
+  });
+
+  test("renders Weather, Finance, and unknown structured widgets without dropping key data (#2)", () => {
+    const rendered = renderAuroraDocument({
+      root: "root",
+      components: [
+        { id: "root", component: "Column", children: ["w1", "f1", "x1"] },
+        {
+          id: "w1",
+          component: "Weather",
+          location: "서울특별시",
+          temperature: 5.7,
+          feelsLike: 3.6,
+          condition: "cloudy",
+          humidity: 64,
+          windSpeed: 2.7,
+          windDirection: "ne",
+          uvIndex: 0,
+          airQuality: {
+            items: [
+              { kind: "pm10", value: 5, grade: "good" },
+              { kind: "pm25", value: 2, grade: "good" },
+            ],
+          },
+        },
+        {
+          id: "f1",
+          component: "Finance",
+          name: "삼성전자",
+          code: "005930",
+          market: "KOSPI",
+          price: 172000,
+          change: -3500,
+          changeRate: -1.99,
+          unit: "원",
+          observedAt: "2026-12-15",
+          basis: "장종료",
+          source: "다음 금융",
+          sourceUrl: "https://finance.daum.net/quotes/A005930",
+        },
+        {
+          id: "x1",
+          component: "Exchange",
+          title: "원/달러 환율",
+          rate: 1432.5,
+          currency: "USD/KRW",
+        },
+      ],
+    });
+
+    expect(rendered.markdown).toContain("서울특별시");
+    expect(rendered.markdown).toContain("5.7°C");
+    expect(rendered.markdown).toContain("PM10 5 (good)");
+    expect(rendered.markdown).toContain("PM2.5 2 (good)");
+
+    expect(rendered.markdown).toContain("삼성전자");
+    expect(rendered.markdown).toContain("005930");
+    expect(rendered.markdown).toContain("172,000원");
+    expect(rendered.markdown).toContain("-1.99%");
+    expect(rendered.markdown).toContain("https://finance.daum.net/quotes/A005930");
+
+    expect(rendered.markdown).toContain("원/달러 환율");
+    expect(rendered.markdown).toContain("1432.5");
+  });
+
   test("falls back to fallbackText when document is null or empty and deduplicates component sources", () => {
     const fallback = renderAuroraDocument(null, "평문 응답입니다.");
     expect(fallback.markdown).toBe("평문 응답입니다.");

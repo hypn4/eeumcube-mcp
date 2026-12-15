@@ -69,8 +69,12 @@ describe("protocol error classification", () => {
     expect(e2.retryAfterSec).toBe(45);
   });
 
-  test("maps 403 unknown to guard_forbidden and 422 to validation", () => {
+  test("maps 403 unknown to guard_forbidden, 404 to non-retryable not_found, and 422 to validation", () => {
     expect(classifyHttpError(403, {}).code).toBe("guard_forbidden");
+    const err404 = classifyHttpError(404, {});
+    expect(err404.code).toBe("not_found");
+    expect(err404.retryable).toBe(false);
+    expect(err404.remediation).toContain("eeumcube_list_threads");
     expect(classifyHttpError(422, {}).code).toBe("validation");
     expect(classifyHttpError(500, null).code).toBe("http");
   });
