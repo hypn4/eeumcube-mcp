@@ -45,7 +45,7 @@ No. Anonymous mode works immediately. Log in only when you want saved thread his
   npx -y eeumcube-mcp status
   npx -y eeumcube-mcp logout
   ```
-- **Headless or server:** Set `EEUMCUBE_COOKIE`, call `eeumcube_auth_import_cookies`, or run `eeumcube-mcp login --cookie "..."`.
+- **Headless or server:** Set `EEUMCUBE_COOKIE`, call `eeumcube_auth_import_cookies`, or pipe cookies via `eeumcube-mcp login --cookie -`.
 
 ## How do I run it over Streamable HTTP?
 

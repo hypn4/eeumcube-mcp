@@ -1,7 +1,11 @@
 import { type McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { EeumCubeClient } from "../client/eeumcube-client.ts";
 
-export function registerResources(server: McpServer, client: EeumCubeClient): void {
+export function registerResources(
+  server: McpServer,
+  client: EeumCubeClient,
+  isRemoteHttp = false,
+): void {
   server.registerResource(
     "eeumcube_auth_status",
     "eeumcube://auth/status",
@@ -11,7 +15,8 @@ export function registerResources(server: McpServer, client: EeumCubeClient): vo
       mimeType: "application/json",
     },
     async (uri) => {
-      const status = await client.getAuthStatus(false);
+      const rawStatus = await client.getAuthStatus(false);
+      const status = isRemoteHttp ? { ...rawStatus, sessionPath: "(redacted)" } : rawStatus;
       return {
         contents: [
           {

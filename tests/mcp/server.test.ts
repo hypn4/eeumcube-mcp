@@ -501,4 +501,45 @@ describe("EeumCube MCP server registration and contracts", () => {
       await close();
     }
   });
+
+  test("redacts local sessionPath on remote Streamable HTTP in auth tools and auth status resource", async () => {
+    const remote = await connectPair({ isRemoteHttp: true });
+    try {
+      const status = await remote.mcpClient.callTool({
+        name: "eeumcube_auth_status",
+        arguments: {},
+      });
+      const sc = status.structuredContent as { sessionPath: string };
+      expect(sc.sessionPath).toBe("(redacted)");
+      const textBlock = (status.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(textBlock).toContain("(redacted)");
+      expect(textBlock).not.toContain(":memory:");
+
+      const imported = await remote.mcpClient.callTool({
+        name: "eeumcube_auth_import_cookies",
+        arguments: { cookieHeader: "PROF=abc", persist: false },
+      });
+      expect((imported.structuredContent as { sessionPath: string }).sessionPath).toBe(
+        "(redacted)",
+      );
+
+      const loggedOut = await remote.mcpClient.callTool({
+        name: "eeumcube_auth_logout",
+        arguments: {},
+      });
+      expect((loggedOut.structuredContent as { sessionPath: string }).sessionPath).toBe(
+        "(redacted)",
+      );
+
+      const res = await remote.mcpClient.readResource({ uri: "eeumcube://auth/status" });
+      const first = res.contents[0];
+      expect(first && "text" in first).toBe(true);
+      const parsed = JSON.parse(first && "text" in first ? first.text : "{}") as {
+        sessionPath: string;
+      };
+      expect(parsed.sessionPath).toBe("(redacted)");
+    } finally {
+      await remote.close();
+    }
+  });
 });

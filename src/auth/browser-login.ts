@@ -281,24 +281,25 @@ async function findPageWsUrl(port: number, timeoutMs = 10_000): Promise<string> 
   throw new Error("Timed out locating browser page target over CDP.");
 }
 
+export function buildBrowserLaunchArgs(profileDir: string): string[] {
+  return [
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-timer-throttling",
+    "--new-window",
+    "about:blank",
+  ];
+}
+
 async function createSystemCdpDriver(browserPath: string): Promise<BrowserLoginSessionDriver> {
   const profileDir = await mkdtemp(join(tmpdir(), "eeumcube-mcp-login-"));
-  const child = spawn(
-    browserPath,
-    [
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-background-timer-throttling",
-      "--new-window",
-      "about:blank",
-    ],
-    {
-      stdio: ["ignore", "ignore", "pipe"],
-      detached: false,
-    },
-  );
+  const child = spawn(browserPath, buildBrowserLaunchArgs(profileDir), {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: false,
+  });
 
   let exited = false;
   child.once("exit", () => {

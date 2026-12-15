@@ -252,3 +252,17 @@ export class CookieJar {
     return this.cookies.size;
   }
 }
+
+export async function resolveCookieInput(
+  rawValue: string,
+  readStdin: () => Promise<string>,
+): Promise<string> {
+  if (rawValue !== "-") {
+    return rawValue;
+  }
+  const value = (await readStdin()).trim();
+  if (!value) {
+    throw new Error("Cookie header read from stdin is empty.");
+  }
+  return value;
+}

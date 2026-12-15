@@ -33,7 +33,7 @@ export function createEeumCubeMcpServer(deps: CreateServerDeps): McpServer {
   registerFileTools(server, deps.client, deps.config, isRemoteHttp);
   registerTrendTools(server, deps.client);
   registerAuthTools(server, deps.client, isRemoteHttp);
-  registerResources(server, deps.client);
+  registerResources(server, deps.client, isRemoteHttp);
   registerPrompts(server);
 
   return server;

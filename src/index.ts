@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { resolveCookieInput } from "./auth/cookie-jar.ts";
 import { EeumCubeClient } from "./client/eeumcube-client.ts";
 import { resolveConfig } from "./config.ts";
 import { SERVER_NAME, SERVER_VERSION } from "./mcp/server.ts";
@@ -24,7 +25,7 @@ Options:
   --allowed-dir <path>    Restrict file upload/download host paths to this directory
   --session-path <path>   Override session.json path (or env EEUMCUBE_SESSION_PATH)
   --browser <path>        Explicit Chromium/Chrome/Edge/Brave binary for login
-  --cookie <header>       Import raw Cookie header during login subcommand
+  --cookie <header|->     Import Cookie header during login ("-" reads from stdin)
   --timeout <seconds>     Login timeout in seconds (default: 180)
   --no-transfer           Skip migrating anonymous threads after login
   -v, --version           Print version
@@ -72,8 +73,15 @@ async function main(): Promise<void> {
 
   if (command === "login") {
     if (values.cookie) {
+      const cookieHeader = await resolveCookieInput(values.cookie, async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of process.stdin) {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        }
+        return Buffer.concat(chunks).toString("utf8");
+      });
       const status = await client.importCookies({
-        cookieHeader: values.cookie,
+        cookieHeader,
         persist: true,
         transferAnonThreads: !values["no-transfer"],
       });

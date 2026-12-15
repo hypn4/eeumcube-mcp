@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CookieJar } from "../../src/auth/cookie-jar.ts";
+import { CookieJar, resolveCookieInput } from "../../src/auth/cookie-jar.ts";
 
 describe("CookieJar", () => {
   test("parses Set-Cookie headers with domain, host-only __Host- prefix, path, Secure, and Max-Age", () => {
@@ -96,5 +96,20 @@ describe("CookieJar", () => {
     const hdr = jar.getCookieHeader("https://eeumcube.daum.net/ai/moai/threads");
     expect(hdr.match(/PROF=/g)?.length).toBe(1);
     expect(hdr).toContain("PROF=new");
+  });
+
+  test("resolves --cookie - from stdin and rejects empty stdin payload", async () => {
+    let called = false;
+    const direct = await resolveCookieInput("PROF=abc", async () => {
+      called = true;
+      return "";
+    });
+    expect(direct).toBe("PROF=abc");
+    expect(called).toBe(false);
+
+    const fromStdin = await resolveCookieInput("-", async () => "  PROF=abc; HTS=xyz\r\n");
+    expect(fromStdin).toBe("PROF=abc; HTS=xyz");
+
+    await expect(resolveCookieInput("-", async () => "   \n")).rejects.toThrow(/empty/i);
   });
 });

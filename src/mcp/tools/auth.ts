@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { EeumCubeClient } from "../../client/eeumcube-client.ts";
+import type { AuthStatusResult, EeumCubeClient } from "../../client/eeumcube-client.ts";
 import {
   AuthStatusOutputSchema,
   BrowserLoginStatusSchema,
@@ -19,6 +19,13 @@ const StoredCookieInputSchema = z.object({
   httpOnly: z.boolean().default(false),
   expiresAtMs: z.number().optional(),
 });
+
+function sanitizeAuthStatusForTransport(
+  status: AuthStatusResult,
+  isRemoteHttp: boolean,
+): AuthStatusResult {
+  return isRemoteHttp ? { ...status, sessionPath: "(redacted)" } : status;
+}
 
 export function registerAuthTools(
   server: McpServer,
@@ -47,7 +54,10 @@ export function registerAuthTools(
     },
     async (args) => {
       try {
-        const status = await client.getAuthStatus(args.refresh ?? false);
+        const status = sanitizeAuthStatusForTransport(
+          await client.getAuthStatus(args.refresh ?? false),
+          isRemoteHttp,
+        );
         const lines = [
           `Mode: ${status.mode} (loggedIn=${status.loggedIn})`,
           `UID: ${status.uid || "(none)"}${status.userName ? ` | User: ${status.userName}` : ""}`,
@@ -188,25 +198,28 @@ export function registerAuthTools(
             content: [{ type: "text", text: "Provide either cookieHeader or cookies[]." }],
           };
         }
-        const status = await client.importCookies({
-          ...(args.cookieHeader ? { cookieHeader: args.cookieHeader } : {}),
-          ...(args.cookies
-            ? {
-                cookies: args.cookies.map((c) => ({
-                  name: c.name,
-                  value: c.value,
-                  domain: c.domain,
-                  path: c.path,
-                  hostOnly: c.hostOnly,
-                  secure: c.secure,
-                  httpOnly: c.httpOnly,
-                  ...(c.expiresAtMs !== undefined ? { expiresAtMs: c.expiresAtMs } : {}),
-                })),
-              }
-            : {}),
-          persist: args.persist,
-          transferAnonThreads: args.transferAnonThreads,
-        });
+        const status = sanitizeAuthStatusForTransport(
+          await client.importCookies({
+            ...(args.cookieHeader ? { cookieHeader: args.cookieHeader } : {}),
+            ...(args.cookies
+              ? {
+                  cookies: args.cookies.map((c) => ({
+                    name: c.name,
+                    value: c.value,
+                    domain: c.domain,
+                    path: c.path,
+                    hostOnly: c.hostOnly,
+                    secure: c.secure,
+                    httpOnly: c.httpOnly,
+                    ...(c.expiresAtMs !== undefined ? { expiresAtMs: c.expiresAtMs } : {}),
+                  })),
+                }
+              : {}),
+            persist: args.persist,
+            transferAnonThreads: args.transferAnonThreads,
+          }),
+          isRemoteHttp,
+        );
         return okToolResult(
           status.loggedIn
             ? `Imported cookies and verified logged-in session (uid=${status.uid}).`
@@ -236,7 +249,7 @@ export function registerAuthTools(
     },
     async () => {
       try {
-        const status = await client.logout();
+        const status = sanitizeAuthStatusForTransport(await client.logout(), isRemoteHttp);
         return okToolResult("Logged out and removed saved EeumCube session.", { ...status });
       } catch (err) {
         return errorToolResult(err);

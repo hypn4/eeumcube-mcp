@@ -45,7 +45,7 @@ Bun으로 실행할 때:
   npx -y eeumcube-mcp status
   npx -y eeumcube-mcp logout
   ```
-- **헤드리스 및 서버:** `EEUMCUBE_COOKIE` 환경 변수를 설정하거나 `eeumcube_auth_import_cookies`, `eeumcube-mcp login --cookie "..."`를 사용하세요.
+- **헤드리스 및 서버:** `EEUMCUBE_COOKIE` 환경 변수를 설정하거나 `eeumcube_auth_import_cookies`, `eeumcube-mcp login --cookie -`(표준 입력)를 사용하세요.
 
 ## Streamable HTTP 모드는 어떻게 실행하나요?
 

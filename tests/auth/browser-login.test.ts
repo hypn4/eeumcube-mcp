@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BrowserLoginManager,
   type BrowserLoginSessionDriver,
+  buildBrowserLaunchArgs,
   type CdpCookie,
   discoverSystemBrowser,
   filterDaumSessionCookies,
@@ -26,6 +27,13 @@ describe("discoverSystemBrowser", () => {
         (p) => p === "/usr/bin/chromium" || p === "/usr/bin/google-chrome",
       ),
     ).toBe("/usr/bin/google-chrome");
+  });
+
+  test("binds CDP remote debugging explicitly to 127.0.0.1 loopback", () => {
+    const args = buildBrowserLaunchArgs("/tmp/profile-dir");
+    expect(args).toContain("--remote-debugging-address=127.0.0.1");
+    expect(args).toContain("--remote-debugging-port=0");
+    expect(args).toContain("--user-data-dir=/tmp/profile-dir");
   });
 });
 
