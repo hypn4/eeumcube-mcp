@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { BrowserLoginManager } from "../../src/auth/browser-login.ts";
 import { MemorySessionStore } from "../../src/auth/session-store.ts";
 import { EeumCubeClient, type FetchLike } from "../../src/client/eeumcube-client.ts";
 import { resolveConfig } from "../../src/config.ts";
@@ -672,5 +673,263 @@ describe("EeumCubeClient envelope rules, streaming, resume, cancel, and regenera
     await expect(
       client.regenerate({ threadId: "th-long", retryTargetItemId: "nonexistent:assistant" }),
     ).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("resumes from after_seq=0 when Aurora patch base_cursor mismatches without advancing seq first (#1a)", async () => {
+    const resumeUrls: string[] = [];
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/ai/moai/stream?")) {
+        return sseResponse([
+          { event: "thread", data: { thread_id: "th-cur" } },
+          {
+            event: "snapshot",
+            data: {
+              seq: 1,
+              status: "running",
+              thread_id: "th-cur",
+              aurora: {
+                kind: "checkpoint",
+                cursor: 1,
+                document: {
+                  root: "root",
+                  components: [{ id: "root", component: "Text", text: "A" }],
+                },
+              },
+            },
+          },
+          {
+            // Valid snapshot delta (base_seq=1 -> seq=2), BUT Aurora base_cursor=99 mismatches cursor=1!
+            event: "snapshot",
+            data: {
+              seq: 2,
+              base_seq: 1,
+              status: "running",
+              stream_update: { kind: "delta", removed: [] },
+              aurora: {
+                kind: "patch",
+                base_cursor: 99,
+                cursor: 100,
+                patches: [{ op: "append_text", id: "root", text: "B" }],
+              },
+            },
+          },
+        ]);
+      }
+      if (url.includes("/threads/th-cur/stream?")) {
+        resumeUrls.push(url);
+        return sseResponse([
+          {
+            event: "snapshot",
+            data: {
+              seq: 3,
+              status: "completed",
+              thread_id: "th-cur",
+              aurora: {
+                kind: "checkpoint",
+                cursor: 3,
+                document: {
+                  root: "root",
+                  components: [{ id: "root", component: "Text", text: "Recovered" }],
+                },
+              },
+            },
+          },
+        ]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+    const res = await client.ask({ query: "cursor gap" });
+    expect(res.markdown).toBe("Recovered");
+    expect(resumeUrls[0]).toContain("after_seq=0");
+  });
+
+  test("getThread with order=desc and markRead=true marks newest (first) assistant message (#3)", async () => {
+    let markedItemId = "";
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/threads/th-ord/items?")) {
+        return Response.json({
+          success: true,
+          data: {
+            thread: { id: "th-ord", title: "desc order" },
+            // desc order: newest first!
+            items: [
+              {
+                id: "newest:assistant",
+                type: "assistant_message",
+                turn_seq: 2,
+                content: [{ text: "new" }],
+              },
+              { id: "newest:user", type: "user_message", turn_seq: 2, content: [{ text: "q2" }] },
+              {
+                id: "oldest:assistant",
+                type: "assistant_message",
+                turn_seq: 1,
+                content: [{ text: "old" }],
+              },
+              { id: "oldest:user", type: "user_message", turn_seq: 1, content: [{ text: "q1" }] },
+            ],
+            has_more: false,
+            next_before: null,
+          },
+        });
+      }
+      if (url.includes("/threads/th-ord/read?")) {
+        const body = JSON.parse(String(init?.body)) as { item_id?: string };
+        markedItemId = body.item_id ?? "";
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+    await client.getThread("th-ord", { order: "desc", markRead: true });
+    expect(markedItemId).toBe("newest:assistant");
+  });
+
+  test("startBrowserLogin fails and does NOT overwrite session.json when bootstrap verifies loggedIn=false (#4)", async () => {
+    const store = new MemorySessionStore();
+    const mgr = new BrowserLoginManager({
+      driverFactory: async () => ({
+        async setCookie() {},
+        async navigate() {},
+        async checkLoginState() {
+          return { loggedIn: true, uid: "FAKE", userName: "fake" };
+        },
+        async getAllCookies() {
+          return [];
+        },
+        async close() {},
+      }),
+      pollIntervalMs: 5,
+    });
+
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        // Server still says NOT logged in!
+        return new Response(bootstrapHtml(false), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: store,
+      browserLoginManager: mgr,
+      config: resolveConfig(),
+    });
+
+    const result = await client.startBrowserLogin({ wait: true, timeoutSeconds: 5 });
+    expect(result.state).toBe("failed");
+    expect(await store.load()).toBeNull();
+  });
+
+  test("checkSessionDrift clears stale persisted session.json on X-AI-Login: none without masking original API errors (#6)", async () => {
+    const store = new MemorySessionStore();
+    await store.save({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      uid: "u_test_1",
+      cookies: [
+        {
+          name: "PROF",
+          value: "expired",
+          domain: ".daum.net",
+          path: "/",
+          hostOnly: false,
+          secure: true,
+          httpOnly: true,
+        },
+      ],
+    });
+
+    let bootstrapCalls = 0;
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        bootstrapCalls += 1;
+        // First bootstrap thinks logged in; after drift server confirms logged out
+        return new Response(
+          bootstrapHtml(bootstrapCalls === 1, bootstrapCalls === 1 ? "u_test_1" : ""),
+          {
+            status: 200,
+          },
+        );
+      }
+      if (url.includes("/ai/moai/threads?")) {
+        return new Response(JSON.stringify({ code: "login_required" }), {
+          status: 401,
+          headers: { "content-type": "application/json", "x-ai-login": "none" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: store,
+      config: resolveConfig(),
+    });
+
+    await expect(client.listThreads()).rejects.toMatchObject({ code: "login_required" });
+    expect(await store.load()).toBeNull();
+    const status = await client.getAuthStatus(false);
+    expect(status.sessionSource).toBe("anonymous");
+  });
+
+  test("propagates 409 thread_running on ask instead of silently returning another turn's stream (#1)", async () => {
+    let resumeCalled = false;
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/ai/moai/stream?")) {
+        return new Response(
+          JSON.stringify({ code: "thread_running", message: "already running" }),
+          {
+            status: 409,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/threads/th-busy/stream?")) {
+        resumeCalled = true;
+        return sseResponse([{ event: "snapshot", data: { seq: 1, status: "completed" } }]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    await expect(
+      client.ask({ query: "new prompt", threadId: "th-busy", turn: 2 }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "thread_running",
+    });
+    expect(resumeCalled).toBe(false);
   });
 });

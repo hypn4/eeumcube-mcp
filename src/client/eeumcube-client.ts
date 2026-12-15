@@ -472,8 +472,27 @@ export class EeumCubeClient {
   private async checkSessionDrift(res: Response, expectedEpoch: number): Promise<void> {
     if (expectedEpoch !== this.sessionEpoch || !this.pageState.loggedIn) return;
     const aiLogin = parseAiLoginHeader(res.headers);
-    if (aiLogin === "none" || aiLogin === "changed") {
-      await this.runSingleFlightBootstrap(false);
+    if (aiLogin !== "none" && aiLogin !== "changed") return;
+    const prevSource = this.sessionSource;
+    try {
+      const nextState = await this.runSingleFlightBootstrap(false);
+      if (expectedEpoch !== this.sessionEpoch) return;
+      if (!nextState.loggedIn && prevSource === "file") {
+        await this.sessionStore.clear().catch(() => {});
+        this.sessionSource = "anonymous";
+      } else if (aiLogin === "changed" && nextState.loggedIn && prevSource === "file") {
+        await this.sessionStore
+          .save({
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            ...(nextState.uid ? { uid: nextState.uid } : {}),
+            ...(nextState.userName ? { userName: nextState.userName } : {}),
+            cookies: this.jar.toJSON(),
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Never let drift recovery failure mask the original HTTP response or error
     }
   }
 
@@ -737,6 +756,12 @@ export class EeumCubeClient {
           }
 
           const nextState = await this.executeBootstrapLocked(false);
+          if (!nextState.loggedIn) {
+            this.sessionSource = "anonymous";
+            throw new Error(
+              "Browser login reached EeumCube, but server bootstrap did not verify a logged-in session.",
+            );
+          }
           await this.sessionStore.save({
             version: 1,
             updatedAt: new Date().toISOString(),
@@ -933,7 +958,6 @@ export class EeumCubeClient {
     const progressPromises: Promise<void>[] = [];
     const maxResumes = 2;
     let resumeAttempts = 0;
-    let handledThreadRunning = false;
     let currentOpener: () => Promise<Response> = openInitial;
 
     try {
@@ -941,22 +965,18 @@ export class EeumCubeClient {
         const res = await currentOpener();
         if (!res.ok || !res.body) {
           const errBody = await this.parseJsonSafe(res);
-          const apiErr = classifyHttpError(res.status, errBody, res.headers, "aurora stream");
-          if (apiErr.code === "thread_running" && threadId && !handledThreadRunning) {
-            handledThreadRunning = true;
-            currentOpener = () => openResume(threadId, 0);
-            continue;
-          }
-          throw apiErr;
+          throw classifyHttpError(res.status, errBody, res.headers, "aurora stream");
         }
 
         const attempt: {
           needsResume: boolean;
+          resetCheckpoint: boolean;
           resumeTarget: { threadId: string; afterSeq: number } | null;
           reachedTerminal: boolean;
           fatalStreamError: EeumCubeApiError | null;
         } = {
           needsResume: false,
+          resetCheckpoint: false,
           resumeTarget: null,
           reachedTerminal: false,
           fatalStreamError: null,
@@ -1022,20 +1042,22 @@ export class EeumCubeClient {
                     attempt.needsResume = true;
                     return false;
                   }
-                  snapshotState = applied.state;
                   if (parsed.aurora && typeof parsed.aurora === "object") {
                     const auroraEnv = parsed.aurora as AuroraEnvelope;
                     const docResult = auroraReducer.apply(auroraEnv);
                     if (
                       docResult === null &&
                       !auroraEnv.document &&
+                      !auroraEnv.reset &&
                       Array.isArray(auroraEnv.patches) &&
                       auroraEnv.patches.length > 0
                     ) {
                       attempt.needsResume = true;
+                      attempt.resetCheckpoint = true;
                       return false;
                     }
                   }
+                  snapshotState = applied.state;
                   const snap = snapshotState.snapshot;
                   if (snap) {
                     if (typeof snap.thread_id === "string" && snap.thread_id) {
@@ -1117,7 +1139,13 @@ export class EeumCubeClient {
           if (resumeAttempts < maxResumes) {
             resumeAttempts += 1;
             const targetId = attempt.resumeTarget?.threadId ?? threadId;
-            const afterSeq = attempt.resumeTarget?.afterSeq ?? snapshotState.seq ?? 0;
+            const afterSeq = attempt.resetCheckpoint
+              ? 0
+              : (attempt.resumeTarget?.afterSeq ?? snapshotState.seq ?? 0);
+            if (attempt.resetCheckpoint) {
+              snapshotState = INITIAL_SNAPSHOT_STATE;
+              auroraReducer.apply({ reset: true });
+            }
             if (!targetId) {
               throw new EeumCubeApiError(
                 502,
@@ -1243,7 +1271,7 @@ export class EeumCubeClient {
     if (!found || targetIdx < 0) {
       throw new EeumCubeApiError(
         404,
-        "validation",
+        "not_found",
         `Target item "${retryTargetItemId}" was not found in thread "${threadId}"`,
         { retryable: false },
       );
@@ -1380,7 +1408,10 @@ export class EeumCubeClient {
       .filter((m): m is ThreadMessage => m !== null);
 
     if (options.markRead) {
-      const latestAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+      const latestAssistant =
+        options.order === "desc"
+          ? messages.find((m) => m.role === "assistant")
+          : [...messages].reverse().find((m) => m.role === "assistant");
       if (latestAssistant) {
         await this.markThreadRead(id, latestAssistant.id).catch(() => {});
       }
@@ -1537,7 +1568,7 @@ export class EeumCubeClient {
     }>(buildApiUrl(`/shares/${encodeURIComponent(sid)}`), "shared thread");
 
     if (!data.thread?.id) {
-      throw new EeumCubeApiError(404, "http", "shared thread not found");
+      throw new EeumCubeApiError(404, "not_found", "shared thread not found");
     }
     const createdAt = toIso(data.created_ts_ms);
     return {
@@ -1689,7 +1720,11 @@ export class EeumCubeClient {
       uniqueIds.map(async (fileId) => {
         const gwTicket = ticketByFileId.get(fileId);
         if (!gwTicket) {
-          throw new EeumCubeApiError(404, "http", `Download ticket missing for fileId ${fileId}`);
+          throw new EeumCubeApiError(
+            404,
+            "not_found",
+            `Download ticket missing for fileId ${fileId}`,
+          );
         }
 
         // External gateway: NEVER send Daum cookies, but send Origin matching JWT origin claim
