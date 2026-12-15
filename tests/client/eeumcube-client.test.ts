@@ -404,6 +404,7 @@ describe("EeumCubeClient envelope rules, streaming, resume, cancel, and regenera
         gatewayCookieHeader = h.get("cookie");
         expect(h.get("authorization")).toBe("Bearer gw-1");
         expect(h.get("x-artifact-token")).toBe("tok-1");
+        expect(h.get("origin")).toBe("https://eeumcube.daum.net");
         return Response.json({
           file_id: "fid-1",
           version: 1,
@@ -420,6 +421,7 @@ describe("EeumCubeClient envelope rules, streaming, resume, cancel, and regenera
         const h = new Headers(init?.headers);
         trendCookieHeader = h.get("cookie");
         expect(h.get("authorization")).toBe("Bearer trend-jwt");
+        expect(h.get("origin")).toBe("https://eeumcube.daum.net");
         return Response.json({
           createdAt: "2026-12-16T01:00:00+09:00",
           updatedAt: "2026-12-16T01:00:00+09:00",

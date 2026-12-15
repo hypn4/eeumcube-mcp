@@ -1510,7 +1510,7 @@ export class EeumCubeClient {
         bytesCopy.set(file.data);
         formData.append("file", new Blob([bytesCopy], { type: contentType }), file.filename);
 
-        // External gateway: NEVER send Daum cookies
+        // External gateway: NEVER send Daum cookies, but send Origin matching JWT origin claim
         const uploadRes = await this.fetchImpl(
           `${gatewayUrl}/${encodeURIComponent(ticket.file_id)}`,
           {
@@ -1518,6 +1518,8 @@ export class EeumCubeClient {
             headers: {
               Authorization: `Bearer ${ticket.gateway_ticket}`,
               "X-Artifact-Token": ticket.token,
+              Origin: EEUMCUBE_ORIGIN,
+              Referer: `${EEUMCUBE_ORIGIN}/`,
               "User-Agent": this.config.userAgent,
             },
             body: formData,
@@ -1587,12 +1589,14 @@ export class EeumCubeClient {
           throw new EeumCubeApiError(404, "http", `Download ticket missing for fileId ${fileId}`);
         }
 
-        // External gateway: NEVER send Daum cookies
+        // External gateway: NEVER send Daum cookies, but send Origin matching JWT origin claim
         const res = await this.fetchImpl(`${gatewayUrl}/${encodeURIComponent(fileId)}`, {
           method: "GET",
           headers: {
             Authorization: `Bearer ${gwTicket}`,
             "X-Artifact-Token": ticketData.token!,
+            Origin: EEUMCUBE_ORIGIN,
+            Referer: `${EEUMCUBE_ORIGIN}/`,
             "User-Agent": this.config.userAgent,
           },
           signal: AbortSignal.timeout(this.config.streamOverallTimeoutMs),
@@ -1654,11 +1658,13 @@ export class EeumCubeClient {
       throw new EeumCubeApiError(502, "aurora_error", "trend ticket missing");
     }
 
-    // External gateway: NEVER send Daum cookies
+    // External gateway: NEVER send Daum cookies, but send Origin matching JWT origin claim
     const res = await this.fetchImpl(gatewayUrl, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${ticketData.ticket}`,
+        Origin: EEUMCUBE_ORIGIN,
+        Referer: `${EEUMCUBE_ORIGIN}/`,
         "User-Agent": this.config.userAgent,
       },
       signal: AbortSignal.timeout(this.config.requestTimeoutMs),
