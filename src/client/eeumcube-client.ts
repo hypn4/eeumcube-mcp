@@ -416,7 +416,11 @@ export class EeumCubeClient {
     needTermsAgree: null,
   };
 
-  /** Single-flight mutex shared by initial bootstrap & X-AI-Login drift recovery. */
+  /** Monotonic epoch incremented on every auth mutation (login/import/logout) to discard stale cookies. */
+  private sessionEpoch = 0;
+  /** Serialized auth transition queue so bootstrap, drift recovery, login, import, and logout never interleave. */
+  private authQueue: Promise<void> = Promise.resolve();
+  /** Single-flight promise shared by concurrent read-only bootstrap/drift callers within the same epoch. */
   private bootstrapFlight: Promise<BootstrapPageState> | null = null;
 
   constructor(options: EeumCubeClientOptions = {}) {
@@ -430,8 +434,20 @@ export class EeumCubeClient {
     return this.pageState.loggedIn ? undefined : ANON_AUTH_HINT;
   }
 
-  private buildOriginHeaders(extra: Record<string, string> = {}): Record<string, string> {
-    const cookieHeader = this.jar.getCookieHeader(EEUMCUBE_PAGE_URL);
+  private withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.authQueue.then(fn, fn);
+    this.authQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private buildOriginHeaders(
+    url: string,
+    extra: Record<string, string> = {},
+  ): Record<string, string> {
+    const cookieHeader = this.jar.getCookieHeader(url);
     return {
       "User-Agent": this.config.userAgent,
       "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
@@ -445,19 +461,65 @@ export class EeumCubeClient {
     };
   }
 
-  private absorbResponseCookies(res: Response, url: string): void {
+  private absorbResponseCookies(res: Response, url: string, expectedEpoch: number): void {
+    if (expectedEpoch !== this.sessionEpoch) return;
     const setCookies = getSetCookies(res.headers);
     if (setCookies.length > 0) {
       this.jar.setFromSetCookieHeaders(setCookies, url);
     }
   }
 
-  private async checkSessionDrift(res: Response): Promise<void> {
-    if (!this.pageState.loggedIn) return;
+  private async checkSessionDrift(res: Response, expectedEpoch: number): Promise<void> {
+    if (expectedEpoch !== this.sessionEpoch || !this.pageState.loggedIn) return;
     const aiLogin = parseAiLoginHeader(res.headers);
     if (aiLogin === "none" || aiLogin === "changed") {
       await this.runSingleFlightBootstrap(false);
     }
+  }
+
+  private async executeBootstrapLocked(loadPersisted: boolean): Promise<BootstrapPageState> {
+    const epochAtStart = this.sessionEpoch;
+    if (loadPersisted) {
+      if (this.config.cookieEnv) {
+        this.jar.clear();
+        this.jar.setFromCookieHeader(this.config.cookieEnv);
+        this.sessionSource = "env";
+      } else {
+        const saved = await this.sessionStore.load();
+        if (saved && saved.cookies.length > 0) {
+          this.jar.clear();
+          this.jar.setCookies(saved.cookies);
+          this.sessionSource = "file";
+        } else {
+          this.sessionSource = "anonymous";
+        }
+      }
+    }
+
+    const cookieHeader = this.jar.getCookieHeader(EEUMCUBE_PAGE_URL);
+    const res = await this.fetchImpl(EEUMCUBE_PAGE_URL, {
+      method: "GET",
+      headers: {
+        "User-Agent": this.config.userAgent,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
+      signal: AbortSignal.timeout(this.config.requestTimeoutMs),
+    });
+
+    this.absorbResponseCookies(res, EEUMCUBE_PAGE_URL, epochAtStart);
+    if (!res.ok) {
+      throw classifyHttpError(res.status, null, res.headers, "bootstrap /moai?w=ai");
+    }
+
+    const html = await res.text();
+    this.pageState = parseBootstrapHtml(html);
+    if (!this.pageState.loggedIn && this.sessionSource !== "env") {
+      this.sessionSource = "anonymous";
+    }
+    this.bootstrapped = true;
+    return this.pageState;
   }
 
   private async runSingleFlightBootstrap(loadPersisted: boolean): Promise<BootstrapPageState> {
@@ -465,50 +527,7 @@ export class EeumCubeClient {
       return this.bootstrapFlight;
     }
 
-    const flight = (async () => {
-      if (loadPersisted) {
-        if (this.config.cookieEnv) {
-          this.jar.clear();
-          this.jar.setFromCookieHeader(this.config.cookieEnv);
-          this.sessionSource = "env";
-        } else {
-          const saved = await this.sessionStore.load();
-          if (saved && saved.cookies.length > 0) {
-            this.jar.clear();
-            this.jar.setCookies(saved.cookies);
-            this.sessionSource = "file";
-          } else {
-            this.sessionSource = "anonymous";
-          }
-        }
-      }
-
-      const cookieHeader = this.jar.getCookieHeader(EEUMCUBE_PAGE_URL);
-      const res = await this.fetchImpl(EEUMCUBE_PAGE_URL, {
-        method: "GET",
-        headers: {
-          "User-Agent": this.config.userAgent,
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-        signal: AbortSignal.timeout(this.config.requestTimeoutMs),
-      });
-
-      this.absorbResponseCookies(res, EEUMCUBE_PAGE_URL);
-      if (!res.ok) {
-        throw classifyHttpError(res.status, null, res.headers, "bootstrap /moai?w=ai");
-      }
-
-      const html = await res.text();
-      this.pageState = parseBootstrapHtml(html);
-      if (!this.pageState.loggedIn && this.sessionSource !== "env") {
-        this.sessionSource = "anonymous";
-      }
-      this.bootstrapped = true;
-      return this.pageState;
-    })();
-
+    const flight = this.withAuthLock(() => this.executeBootstrapLocked(loadPersisted));
     this.bootstrapFlight = flight;
     try {
       return await flight;
@@ -532,14 +551,15 @@ export class EeumCubeClient {
     extraHeaders: Record<string, string> = {},
   ): Promise<Response> {
     await this.ensureBootstrapped();
+    const epoch = this.sessionEpoch;
     const signal = init.signal ?? AbortSignal.timeout(this.config.requestTimeoutMs);
     const res = await this.fetchImpl(url, {
       ...init,
-      headers: this.buildOriginHeaders(extraHeaders),
+      headers: this.buildOriginHeaders(url, extraHeaders),
       signal,
     });
-    this.absorbResponseCookies(res, url);
-    await this.checkSessionDrift(res);
+    this.absorbResponseCookies(res, url, epoch);
+    await this.checkSessionDrift(res, epoch);
     return res;
   }
 
@@ -640,30 +660,35 @@ export class EeumCubeClient {
     persist?: boolean;
     transferAnonThreads?: boolean;
   }): Promise<AuthStatusResult & { transferredThreads?: number }> {
-    const prevAnonSid = !this.pageState.loggedIn ? this.jar.getCookie("__Host-ai_sid") : undefined;
+    const state = await this.withAuthLock(async () => {
+      const prevAnonSid = !this.pageState.loggedIn
+        ? this.jar.getCookie("__Host-ai_sid")
+        : undefined;
+      this.sessionEpoch += 1;
+      this.jar.clear();
+      if (input.cookieHeader?.trim()) {
+        this.jar.setFromCookieHeader(input.cookieHeader);
+      }
+      if (input.cookies && input.cookies.length > 0) {
+        this.jar.setCookies(input.cookies);
+      }
+      if (prevAnonSid && !this.jar.getCookie("__Host-ai_sid")) {
+        this.jar.setCookie(prevAnonSid);
+      }
 
-    this.jar.clear();
-    if (input.cookieHeader?.trim()) {
-      this.jar.setFromCookieHeader(input.cookieHeader);
-    }
-    if (input.cookies && input.cookies.length > 0) {
-      this.jar.setCookies(input.cookies);
-    }
-    if (prevAnonSid && !this.jar.getCookie("__Host-ai_sid")) {
-      this.jar.setCookie(prevAnonSid);
-    }
-
-    const state = await this.runSingleFlightBootstrap(false);
-    if (input.persist !== false && state.loggedIn) {
-      await this.sessionStore.save({
-        version: 1,
-        updatedAt: new Date().toISOString(),
-        ...(state.uid ? { uid: state.uid } : {}),
-        ...(state.userName ? { userName: state.userName } : {}),
-        cookies: this.jar.toJSON(),
-      });
-      this.sessionSource = "file";
-    }
+      const nextState = await this.executeBootstrapLocked(false);
+      if (input.persist !== false && nextState.loggedIn) {
+        await this.sessionStore.save({
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          ...(nextState.uid ? { uid: nextState.uid } : {}),
+          ...(nextState.userName ? { userName: nextState.userName } : {}),
+          cookies: this.jar.toJSON(),
+        });
+        this.sessionSource = "file";
+      }
+      return nextState;
+    });
 
     let transferredThreads: number | undefined;
     if (state.loggedIn && input.transferAnonThreads) {
@@ -703,21 +728,25 @@ export class EeumCubeClient {
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       onComplete: async (result) => {
-        this.jar.clear();
-        this.jar.setCookies(result.cookies);
-        if (anonSidCookie && !this.jar.getCookie("__Host-ai_sid")) {
-          this.jar.setCookie(anonSidCookie);
-        }
+        const state = await this.withAuthLock(async () => {
+          this.sessionEpoch += 1;
+          this.jar.clear();
+          this.jar.setCookies(result.cookies);
+          if (anonSidCookie && !this.jar.getCookie("__Host-ai_sid")) {
+            this.jar.setCookie(anonSidCookie);
+          }
 
-        const state = await this.runSingleFlightBootstrap(false);
-        await this.sessionStore.save({
-          version: 1,
-          updatedAt: new Date().toISOString(),
-          ...(state.uid ? { uid: state.uid } : {}),
-          ...(state.userName ? { userName: state.userName } : {}),
-          cookies: this.jar.toJSON(),
+          const nextState = await this.executeBootstrapLocked(false);
+          await this.sessionStore.save({
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            ...(nextState.uid ? { uid: nextState.uid } : {}),
+            ...(nextState.userName ? { userName: nextState.userName } : {}),
+            cookies: this.jar.toJSON(),
+          });
+          this.sessionSource = "file";
+          return nextState;
         });
-        this.sessionSource = "file";
 
         let transferredThreads: number | undefined;
         if (shouldTransfer && state.loggedIn) {
@@ -740,23 +769,26 @@ export class EeumCubeClient {
 
   async logout(): Promise<AuthStatusResult> {
     await this.browserLoginManager.cancel().catch(() => {});
-    if (this.bootstrapped && this.pageState.loggedIn) {
-      const logoutUrl = this.pageState.logoutUrl.startsWith("http")
-        ? this.pageState.logoutUrl
-        : `${EEUMCUBE_ORIGIN}${this.pageState.logoutUrl}`;
-      await this.fetchImpl(logoutUrl, {
-        method: "GET",
-        headers: this.buildOriginHeaders({ Accept: "text/html,*/*;q=0.8" }),
-        redirect: "manual",
-        signal: AbortSignal.timeout(this.config.requestTimeoutMs),
-      }).catch(() => {});
-    }
+    await this.withAuthLock(async () => {
+      if (this.bootstrapped && this.pageState.loggedIn) {
+        const logoutUrl = this.pageState.logoutUrl.startsWith("http")
+          ? this.pageState.logoutUrl
+          : `${EEUMCUBE_ORIGIN}${this.pageState.logoutUrl}`;
+        await this.fetchImpl(logoutUrl, {
+          method: "GET",
+          headers: this.buildOriginHeaders(logoutUrl, { Accept: "text/html,*/*;q=0.8" }),
+          redirect: "manual",
+          signal: AbortSignal.timeout(this.config.requestTimeoutMs),
+        }).catch(() => {});
+      }
 
-    await this.sessionStore.clear();
-    this.jar.clear();
-    this.sessionSource = "anonymous";
-    this.bootstrapped = false;
-    await this.runSingleFlightBootstrap(false);
+      this.sessionEpoch += 1;
+      await this.sessionStore.clear();
+      this.jar.clear();
+      this.sessionSource = "anonymous";
+      this.bootstrapped = false;
+      await this.executeBootstrapLocked(false);
+    });
     return this.getAuthStatus(false);
   }
 
@@ -841,7 +873,19 @@ export class EeumCubeClient {
     includeRawComponents: boolean,
     hooks: StreamHooks = {},
   ): Promise<AskResult> {
+    if (hooks.signal?.aborted) {
+      throw hooks.signal.reason instanceof Error
+        ? hooks.signal.reason
+        : new DOMException("Aborted", "AbortError");
+    }
+
     await this.ensureBootstrapped();
+
+    if (hooks.signal?.aborted) {
+      throw hooks.signal.reason instanceof Error
+        ? hooks.signal.reason
+        : new DOMException("Aborted", "AbortError");
+    }
 
     const overallController = new AbortController();
     const overallTimer = setTimeout(() => {
@@ -980,7 +1024,17 @@ export class EeumCubeClient {
                   }
                   snapshotState = applied.state;
                   if (parsed.aurora && typeof parsed.aurora === "object") {
-                    auroraReducer.apply(parsed.aurora as AuroraEnvelope);
+                    const auroraEnv = parsed.aurora as AuroraEnvelope;
+                    const docResult = auroraReducer.apply(auroraEnv);
+                    if (
+                      docResult === null &&
+                      !auroraEnv.document &&
+                      Array.isArray(auroraEnv.patches) &&
+                      auroraEnv.patches.length > 0
+                    ) {
+                      attempt.needsResume = true;
+                      return false;
+                    }
                   }
                   const snap = snapshotState.snapshot;
                   if (snap) {
@@ -1057,15 +1111,28 @@ export class EeumCubeClient {
         if (attempt.fatalStreamError) throw attempt.fatalStreamError;
         if (attempt.reachedTerminal) break;
 
-        if (attempt.needsResume && resumeAttempts < maxResumes) {
-          resumeAttempts += 1;
-          const targetId = attempt.resumeTarget?.threadId ?? threadId;
-          const afterSeq = attempt.resumeTarget?.afterSeq ?? snapshotState.seq ?? 0;
-          if (!targetId) {
-            throw new EeumCubeApiError(502, "stream_interrupted", "Stream gap without thread_id");
+        const prematureRunningEof =
+          snapshotState.snapshot?.status === "running" && Boolean(threadId);
+        if (attempt.needsResume || prematureRunningEof) {
+          if (resumeAttempts < maxResumes) {
+            resumeAttempts += 1;
+            const targetId = attempt.resumeTarget?.threadId ?? threadId;
+            const afterSeq = attempt.resumeTarget?.afterSeq ?? snapshotState.seq ?? 0;
+            if (!targetId) {
+              throw new EeumCubeApiError(
+                502,
+                "stream_interrupted",
+                "Stream interrupted without thread_id",
+              );
+            }
+            currentOpener = () => openResume(targetId, afterSeq);
+            continue;
           }
-          currentOpener = () => openResume(targetId, afterSeq);
-          continue;
+          throw new EeumCubeApiError(
+            502,
+            "stream_interrupted",
+            `Stream ended before reaching a terminal status after ${resumeAttempts} resume attempt(s)`,
+          );
         }
 
         break;
@@ -1074,6 +1141,13 @@ export class EeumCubeClient {
       await Promise.all(progressPromises);
 
       const finalSnapshot: SnapshotRecord | null = snapshotState.snapshot;
+      if (finalSnapshot?.status === "running") {
+        throw new EeumCubeApiError(
+          502,
+          "stream_interrupted",
+          "Stream terminated while turn was still running",
+        );
+      }
       const status = finalSnapshot?.status ?? (fallbackOutputText ? "completed" : "failed");
       const doc = auroraReducer.current();
       const rendered = renderAuroraDocument(doc, fallbackOutputText);
@@ -1135,34 +1209,63 @@ export class EeumCubeClient {
     const threadId = requireNonEmptyId(params.threadId, "threadId");
     const retryTargetItemId = requireNonEmptyId(params.retryTargetItemId, "retryTargetItemId");
 
-    const raw = await this.requestWrapped<{ items?: RawThreadItem[] }>(
-      buildApiUrl(`/threads/${encodeURIComponent(threadId)}/items`, {
-        stream_format: "aurora",
-        limit: 100,
-      }),
-      "regenerate item lookup",
-    );
-    const items = raw.items ?? [];
-    const targetIdx = items.findIndex((it) => it.id === retryTargetItemId);
-    const targetItem = targetIdx >= 0 ? items[targetIdx] : undefined;
+    // Paginate newest-to-older pages until retryTargetItemId is located (bounded at 20 pages)
+    const collectedPages: RawThreadItem[][] = [];
+    let cursor: string | undefined;
+    let found = false;
+    const maxPages = 20;
 
+    for (let page = 0; page < maxPages; page += 1) {
+      const raw = await this.requestWrapped<{
+        items?: RawThreadItem[];
+        has_more?: boolean;
+        next_before?: string | null;
+      }>(
+        buildApiUrl(`/threads/${encodeURIComponent(threadId)}/items`, {
+          stream_format: "aurora",
+          limit: 100,
+          ...(cursor ? { before: cursor } : {}),
+        }),
+        "regenerate item lookup",
+      );
+      const pageItems = raw.items ?? [];
+      collectedPages.unshift(pageItems);
+      if (pageItems.some((it) => it.id === retryTargetItemId)) {
+        found = true;
+        break;
+      }
+      if (!raw.has_more || !raw.next_before) break;
+      cursor = raw.next_before;
+    }
+
+    const items = collectedPages.flat();
+    const targetIdx = items.findIndex((it) => it.id === retryTargetItemId);
+    if (!found || targetIdx < 0) {
+      throw new EeumCubeApiError(
+        404,
+        "validation",
+        `Target item "${retryTargetItemId}" was not found in thread "${threadId}"`,
+        { retryable: false },
+      );
+    }
+
+    const targetItem = items[targetIdx]!;
     let pairedUser: RawThreadItem | undefined;
-    if (targetItem?.user_item_id) {
+    if (targetItem.user_item_id) {
       pairedUser = items.find((it) => it.id === targetItem.user_item_id);
     }
     if (!pairedUser) {
-      const sliceEnd = targetIdx >= 0 ? targetIdx : items.length;
       pairedUser = items
-        .slice(0, sliceEnd)
+        .slice(0, targetIdx)
         .reverse()
         .find((it) => it.type === "user_message");
     }
 
-    const prefixSlice = targetIdx >= 0 ? items.slice(0, targetIdx + 1) : items;
+    const prefixSlice = items.slice(0, targetIdx + 1);
     const countedTurns = prefixSlice.filter(
       (it) => it.type === "user_message" && !it.read_only,
     ).length;
-    const turn = targetItem?.turn_seq ?? pairedUser?.turn_seq ?? Math.max(countedTurns, 1);
+    const turn = targetItem.turn_seq ?? pairedUser?.turn_seq ?? Math.max(countedTurns, 1);
     const query = params.query?.trim() || extractPlainContent(pairedUser?.content);
     const inheritedFileIds = (pairedUser?.attachments ?? [])
       .map((a) => a.file_id)
