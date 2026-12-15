@@ -1,0 +1,45 @@
+{
+  "name": "eeumcube-mcp",
+  "version": "0.1.0",
+  "description": "Model Context Protocol (MCP) server for Daum EeumCube (AURORA_CHAT) with direct HTTP/SSE streaming, in-MCP & CLI Kakao login, thread management, file attachments, and realtime trends.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "eeumcube-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "eeumcube",
+    "daum",
+    "kakao",
+    "ai",
+    "search"
+  ],
+  "scripts": {
+    "dev": "bun run src/index.ts",
+    "build": "bun build src/index.ts --outdir dist --target node --format esm --packages external && chmod +x dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "bun test",
+    "check": "bun run typecheck && bun run lint && bun test && bun run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
