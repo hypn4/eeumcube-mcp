@@ -15,6 +15,7 @@ export interface HttpServerOptions {
   authToken?: string;
   sessionIdleTtlMs?: number;
   maxBodyBytes?: number;
+  maxSessions?: number;
 }
 
 export interface RunningHttpServer {
@@ -32,6 +33,7 @@ interface HttpSessionEntry {
 }
 
 const DEFAULT_MAX_BODY_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_SESSIONS = 100;
 
 class PayloadTooLargeError extends Error {
   constructor(maxBytes: number) {
@@ -119,6 +121,7 @@ export async function startHttpServer(
   const allowRemote = options.allowRemote ?? false;
   const authToken = options.authToken?.trim() || undefined;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_SESSIONS);
   const isRemote = !isLoopbackHost(host);
 
   if (isRemote && !allowRemote) {
@@ -135,7 +138,7 @@ export async function startHttpServer(
   const sessions = new Map<string, HttpSessionEntry>();
   const idleTtlMs = options.sessionIdleTtlMs ?? 30 * 60 * 1000;
 
-  const reaper = setInterval(() => {
+  const pruneIdleSessions = () => {
     const cutoff = Date.now() - idleTtlMs;
     for (const [id, entry] of sessions) {
       if (entry.lastActiveMs < cutoff) {
@@ -144,7 +147,9 @@ export async function startHttpServer(
         void entry.server.close().catch(() => {});
       }
     }
-  }, 60_000);
+  };
+
+  const reaper = setInterval(pruneIdleSessions, 60_000);
   reaper.unref();
 
   const httpServer = createServer(async (req, res) => {
@@ -163,6 +168,12 @@ export async function startHttpServer(
         return;
       }
 
+      // Host validation (DNS rebinding protection across ALL endpoints including /healthz)
+      if (!allowRemote && !isLoopbackHost(parsedHost)) {
+        sendJson(res, 403, { error: "Forbidden host" });
+        return;
+      }
+
       if (reqUrl.pathname === "/healthz" && req.method === "GET") {
         sendJson(res, 200, {
           ok: true,
@@ -175,12 +186,6 @@ export async function startHttpServer(
 
       if (reqUrl.pathname !== "/mcp") {
         sendJson(res, 404, { error: "Not found. Use /mcp for Streamable HTTP MCP endpoint." });
-        return;
-      }
-
-      // Host & Origin validation (DNS rebinding & cross-site protection)
-      if (!allowRemote && !isLoopbackHost(parsedHost)) {
-        sendJson(res, 403, { error: "Forbidden host" });
         return;
       }
 
@@ -227,6 +232,11 @@ export async function startHttpServer(
         }
 
         if (!sessionId && isInitializeRequest(parsedBody)) {
+          pruneIdleSessions();
+          if (sessions.size >= maxSessions) {
+            sendJson(res, 503, { error: "Too many active MCP sessions" });
+            return;
+          }
           const mcpServer = createEeumCubeMcpServer({
             client,
             config,

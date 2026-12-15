@@ -94,6 +94,13 @@ describe("Streamable HTTP MCP transport", () => {
       });
       expect(ipv6Origin.status).not.toBe(403);
 
+      // DNS rebinding on /healthz must also return 403 (#9)
+      const rebindHealth = await fetch(`${server.origin}/healthz`, {
+        method: "GET",
+        headers: { host: "evil.example.com:3100" },
+      });
+      expect(rebindHealth.status).toBe(403);
+
       // Oversized body -> 413 Payload Too Large
       const tooBig = await fetch(server.url, {
         method: "POST",
@@ -102,6 +109,44 @@ describe("Streamable HTTP MCP transport", () => {
       });
       expect(tooBig.status).toBe(413);
     } finally {
+      await server.close();
+    }
+  });
+
+  test("enforces maxSessions limit with HTTP 503 (#9)", async () => {
+    const client = makeTestClient();
+    const config = resolveConfig();
+    const server = await startHttpServer(client, config, {
+      host: "127.0.0.1",
+      port: 0,
+      maxSessions: 1,
+    });
+
+    const c1 = new Client({ name: "c1", version: "1.0.0" });
+    try {
+      await c1.connect(new StreamableHTTPClientTransport(new URL(server.url)));
+
+      // Second concurrent initialize must be rejected with 503
+      const secondInit = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "c2", version: "1.0.0" },
+          },
+        }),
+      });
+      expect(secondInit.status).toBe(503);
+    } finally {
+      await c1.close().catch(() => {});
       await server.close();
     }
   });

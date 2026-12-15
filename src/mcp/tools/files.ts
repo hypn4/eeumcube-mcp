@@ -32,6 +32,23 @@ function sanitizeFilenameSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "_") || "artifact";
 }
 
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function decodeStrictBase64(raw: string, filename: string): Uint8Array {
+  const compact = raw.replace(/\s+/g, "");
+  if (compact.length === 0 || !STRICT_BASE64_RE.test(compact)) {
+    throw new Error(`Invalid base64 payload for inline file "${filename}".`);
+  }
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  const estimatedBytes = (compact.length * 3) / 4 - padding;
+  if (estimatedBytes > MAX_UPLOAD_BYTES) {
+    throw new Error(
+      `File "${filename}" (${estimatedBytes} bytes) exceeds maximum allowed size of 100 MiB.`,
+    );
+  }
+  return new Uint8Array(Buffer.from(compact, "base64"));
+}
+
 async function canonicalizePathWithMissingTail(absPath: string): Promise<string> {
   const tailSegments: string[] = [];
   let cursor = absPath;
@@ -166,10 +183,16 @@ export function registerFileTools(
         }
 
         for (const inline of args.files ?? []) {
-          const buf = Buffer.from(inline.contentBase64, "base64");
+          const filename = basename(inline.filename);
+          if (!isAllowedUploadFilename(filename)) {
+            throw new Error(
+              `Unsupported file extension for "${filename}". Allowed: png, jpg, jpeg, webp, bmp, tif, tiff, pdf, doc, docx, ppt, pptx, xls, xlsx, csv, tsv, hwp, hwpx.`,
+            );
+          }
+          const data = decodeStrictBase64(inline.contentBase64, filename);
           inputs.push({
-            filename: basename(inline.filename),
-            data: new Uint8Array(buf),
+            filename,
+            data,
             ...(inline.mimeType ? { mimeType: inline.mimeType } : {}),
           });
         }
@@ -214,7 +237,7 @@ export function registerFileTools(
         ),
       }),
       annotations: {
-        readOnlyHint: true,
+        readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
         openWorldHint: true,

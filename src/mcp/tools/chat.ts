@@ -31,7 +31,10 @@ export function registerChatTools(server: McpServer, client: EeumCubeClient): vo
       description:
         "Send a question to Daum EeumCube (AURORA_CHAT), either starting a new thread or continuing an existing threadId. Streams real-time stage progress and returns Markdown answer, citations, follow-up suggestions, and threadId.",
       inputSchema: {
-        query: z.string().min(1).describe("Question or prompt to ask EeumCube"),
+        query: z
+          .string()
+          .default("")
+          .describe("Question or prompt to ask EeumCube (may be empty when fileIds are provided)"),
         threadId: z
           .string()
           .min(1)

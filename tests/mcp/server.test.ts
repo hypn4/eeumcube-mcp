@@ -476,4 +476,29 @@ describe("EeumCube MCP server registration and contracts", () => {
       await Promise.all([mcpClient.close(), server.close()]);
     }
   });
+
+  test("supports file-only ask (#7), rejects malformed inline base64 before decoding (#8), and marks download readOnlyHint=false (#13)", async () => {
+    const { mcpClient, close } = await connectPair();
+    try {
+      const { tools } = await mcpClient.listTools();
+      const dlTool = tools.find((t) => t.name === "eeumcube_download_file");
+      expect(dlTool?.annotations?.readOnlyHint).toBe(false);
+
+      // File-only ask with empty query string succeeds
+      const fileOnlyAsk = await mcpClient.callTool({
+        name: "eeumcube_ask",
+        arguments: { query: "", fileIds: ["fid-1"] },
+      });
+      expect(fileOnlyAsk.isError).not.toBe(true);
+
+      // Malformed base64 string must be rejected explicitly
+      const badB64 = await mcpClient.callTool({
+        name: "eeumcube_upload_file",
+        arguments: { files: [{ filename: "ok.png", contentBase64: "!!!not-valid-base64!!!" }] },
+      });
+      expect(badB64.isError).toBe(true);
+    } finally {
+      await close();
+    }
+  });
 });
