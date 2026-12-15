@@ -9,7 +9,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "README.ko.md"
   ],
   "engines": {
     "node": ">=22.0.0"
