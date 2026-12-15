@@ -1,0 +1,111 @@
+import { describe, expect, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { MemorySessionStore } from "../../src/auth/session-store.ts";
+import { EeumCubeClient, type FetchLike } from "../../src/client/eeumcube-client.ts";
+import { resolveConfig } from "../../src/config.ts";
+import { startHttpServer } from "../../src/transport/http.ts";
+
+function makeTestClient(): EeumCubeClient {
+  const fetchImpl: FetchLike = async (input) => {
+    const url = String(input);
+    if (url.includes("/moai?w=ai")) {
+      return new Response(
+        `<script>
+var uid = "";
+var uuid = "u-http";
+var login_yn = "N";
+var SF = { phase: "prod", iam: { login: false, userID: "", userName: "", age_over_14: "A", adult: false, loginUrl: "https:\\/\\/logins.daum.net\\/accounts\\/loginform.do", logoutUrl: "\\/ai\\/moai\\/logout" } };
+</script>`,
+        {
+          status: 200,
+          headers: { "set-cookie": "__Host-ai_sid=http-sid; Path=/; Secure; HttpOnly" },
+        },
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+  return new EeumCubeClient({
+    fetchImpl,
+    sessionStore: new MemorySessionStore(),
+    config: resolveConfig(),
+  });
+}
+
+describe("Streamable HTTP MCP transport", () => {
+  test("refuses non-loopback host unless both allowRemote and authToken are set", async () => {
+    const client = makeTestClient();
+    const config = resolveConfig();
+
+    await expect(
+      startHttpServer(client, config, { host: "0.0.0.0", port: 0, allowRemote: false }),
+    ).rejects.toThrow(/allow-remote/i);
+
+    await expect(
+      startHttpServer(client, config, { host: "0.0.0.0", port: 0, allowRemote: true }),
+    ).rejects.toThrow(/auth-token/i);
+  });
+
+  test("enforces bearer auth token and Origin checks and completes Streamable HTTP MCP round-trip", async () => {
+    const client = makeTestClient();
+    const config = resolveConfig();
+    const server = await startHttpServer(client, config, {
+      host: "127.0.0.1",
+      port: 0,
+      authToken: "secret-test-token",
+    });
+
+    try {
+      // Health check responds OK without auth
+      const health = await fetch(`${server.origin}/healthz`);
+      expect(health.status).toBe(200);
+
+      // Missing bearer token -> 401
+      const unauth = await fetch(server.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      expect(unauth.status).toBe(401);
+
+      // Invalid external Origin -> 403
+      const badOrigin = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-test-token",
+          origin: "https://evil.example.com",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      expect(badOrigin.status).toBe(403);
+
+      // Authorized StreamableHTTPClientTransport round-trip
+      const mcpClient = new Client({ name: "http-test-client", version: "1.0.0" });
+      const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: {
+          headers: {
+            Authorization: "Bearer secret-test-token",
+          },
+        },
+      });
+      await mcpClient.connect(transport);
+      try {
+        const tools = await mcpClient.listTools();
+        expect(tools.tools.length).toBe(19);
+
+        const res = await mcpClient.callTool({
+          name: "eeumcube_auth_status",
+          arguments: {},
+        });
+        expect(res.isError).not.toBe(true);
+        const sc = res.structuredContent as { mode?: string };
+        expect(sc.mode).toBe("anonymous");
+      } finally {
+        await mcpClient.close();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+});
