@@ -14,7 +14,7 @@
     "url": "https://github.com/hypn4/eeumcube-mcp/issues"
   },
   "bin": {
-    "eeumcube-mcp": "./dist/index.js"
+    "eeumcube-mcp": "dist/index.js"
   },
   "files": [
     "dist",
