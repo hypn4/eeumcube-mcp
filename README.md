@@ -6,6 +6,13 @@ English | [한국어](README.ko.md) | [npm](https://www.npmjs.com/package/eeumcu
 
 Just an MCP server made to celebrate the launch of [Daum EeumCube](https://eeumcube.daum.net) (Everyone's AI).
 
+## What does it look like in action?
+
+| Prompt | Demo |
+| --- | --- |
+| Fetch the top 5 Daum realtime trends and summarize the #1 keyword with `planPreset: "trending_topic"`. | ![Realtime trends demo](https://raw.githubusercontent.com/hypn4/eeumcube-mcp/main/assets/demo-trends.gif) |
+| Research domestic AI agent MCP adoption trends in `balanced` mode with source URLs. | ![Balanced research demo](https://raw.githubusercontent.com/hypn4/eeumcube-mcp/main/assets/demo-research.gif) |
+
 ## How do I connect it to an MCP client?
 
 Add this block to your MCP client config (Claude Desktop, Cursor, Claude Code, Codex, or OMP). Requires Node.js 22+ for `npx`, or Bun for `bunx`.

@@ -6,6 +6,13 @@
 
 모두의 AI([다음 이음큐브](https://eeumcube.daum.net)) 출시 기념으로 그냥 만든 MCP 서버입니다.
 
+## 실제로 어떻게 동작하나요?
+
+| 프롬프트 | 시연 |
+| --- | --- |
+| `이음큐브로 지금 다음 실시간 트렌드 TOP 5 뽑고, 1위 키워드를 트렌드 프리셋으로 요약해줘.` | ![실시간 트렌드 시연](https://raw.githubusercontent.com/hypn4/eeumcube-mcp/main/assets/demo-trends.gif) |
+| `이음큐브로 국내 AI 에이전트 MCP 도입 동향을 균형 모드로 조사하고 출처 URL까지 정리해줘.` | ![균형 모드 조사 시연](https://raw.githubusercontent.com/hypn4/eeumcube-mcp/main/assets/demo-research.gif) |
+
 ## MCP 클라이언트에는 어떻게 연결하나요?
 
 MCP 클라이언트(Claude Desktop, Cursor, Claude Code, Codex, OMP) 설정에 아래 블록을 넣으면 됩니다. `npx`는 Node.js 22 이상이 필요합니다.
