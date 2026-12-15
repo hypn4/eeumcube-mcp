@@ -1,0 +1,452 @@
+import { describe, expect, test } from "bun:test";
+import { MemorySessionStore } from "../../src/auth/session-store.ts";
+import { EeumCubeClient, type FetchLike } from "../../src/client/eeumcube-client.ts";
+import { resolveConfig } from "../../src/config.ts";
+import { EeumCubeApiError } from "../../src/protocol/errors.ts";
+
+function sseResponse(
+  frames: Array<{ event: string; data: unknown }>,
+  headers: Record<string, string> = {},
+): Response {
+  const payload = frames
+    .map((f) => `event: ${f.event}\ndata: ${JSON.stringify(f.data)}\n\n`)
+    .join("");
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(payload));
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream", ...headers },
+  });
+}
+
+function bootstrapHtml(loggedIn: boolean, uid = ""): string {
+  return `<script>
+var uid = "${uid}";
+var uuid = "uuid-test";
+var login_yn = "${loggedIn ? "Y" : "N"}";
+var SF = { phase: "prod", iam: { login: ${loggedIn}, userID: "${loggedIn ? "u1" : ""}", userName: "${loggedIn ? "testuser" : ""}", age_over_14: "Y", adult: true, loginUrl: "https:\\/\\/logins.daum.net\\/accounts\\/loginform.do", logoutUrl: "\\/ai\\/moai\\/logout" } };
+var aiTrend = {ticketUrl: "\\/ai\\/moai\\/trend\\/ticket", gatewayUrl: "https:\\/\\/gateway.daum.net\\/realtime-trend\\/web-v1\\/keywords"};
+var aiFile = {ticketUrl: "\\/ai\\/moai\\/file\\/ticket", downloadTicketUrl: "\\/ai\\/moai\\/file\\/download-ticket", gatewayUrl: "https:\\/\\/gateway.daum.net\\/media\\/moai-artifacts\\/v1\\/artifacts\\/v1"};
+</script>`;
+}
+
+describe("EeumCubeClient bootstrap, single-flight mutex, and drift handling", () => {
+  test("coalesces concurrent anonymous bootstrap calls into a single GET /moai?w=ai", async () => {
+    let bootstrapCount = 0;
+    const gate = Promise.withResolvers<void>();
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        bootstrapCount += 1;
+        await gate.promise;
+        return new Response(bootstrapHtml(false), {
+          status: 200,
+          headers: {
+            "content-type": "text/html",
+            "set-cookie": "__Host-ai_sid=anon-1; Path=/; Secure; HttpOnly",
+          },
+        });
+      }
+      if (url.includes("/threads?")) {
+        return Response.json(
+          { success: true, data: { items: [], pinned: [], has_more: false, next_before: null } },
+          { headers: { "x-ai-login": "none" } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    const pending = Promise.all([
+      client.listThreads(),
+      client.listThreads(),
+      client.listThreads(),
+      client.listThreads(),
+      client.listThreads(),
+    ]);
+    await Promise.resolve();
+    gate.resolve();
+    await pending;
+
+    expect(bootstrapCount).toBe(1);
+    const auth = await client.getAuthStatus();
+    expect(auth.loggedIn).toBe(false);
+    expect(auth.authHint).toContain("eeumcube_auth_login");
+  });
+
+  test("handles concurrent X-AI-Login drift via single-flight re-bootstrap without corrupting state", async () => {
+    const store = new MemorySessionStore();
+    await store.save({
+      version: 1,
+      updatedAt: "2026-12-16T00:00:00.000Z",
+      uid: "u_test_1",
+      userName: "testuser",
+      cookies: [
+        {
+          name: "PROF",
+          value: "expired-token",
+          domain: ".daum.net",
+          path: "/",
+          hostOnly: false,
+          secure: true,
+          httpOnly: true,
+        },
+      ],
+    });
+
+    let bootstrapCalls = 0;
+    const driftGate = Promise.withResolvers<void>();
+    const fetchImpl: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        bootstrapCalls += 1;
+        if (bootstrapCalls === 2) {
+          await driftGate.promise;
+        }
+        // First bootstrap looks logged in; second bootstrap after drift shows logged out
+        return new Response(
+          bootstrapHtml(bootstrapCalls === 1, bootstrapCalls === 1 ? "u_test_1" : ""),
+          {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          },
+        );
+      }
+      if (url.includes("/threads?")) {
+        return Response.json(
+          { success: true, data: { items: [], pinned: [], has_more: false, next_before: null } },
+          { headers: { "x-ai-login": "none" } },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({ fetchImpl, sessionStore: store, config: resolveConfig() });
+    await client.ensureBootstrapped();
+    expect((await client.getAuthStatus()).loggedIn).toBe(true);
+
+    // Concurrent calls all receive X-AI-Login: none while client believed it was logged in
+    const concurrent = Promise.all([
+      client.listThreads(),
+      client.listThreads(),
+      client.listThreads(),
+    ]);
+    await Promise.resolve();
+    driftGate.resolve();
+    await concurrent;
+    expect(bootstrapCalls).toBe(2); // 1 initial + 1 coalesced drift recovery
+    expect((await client.getAuthStatus()).loggedIn).toBe(false);
+  });
+});
+
+describe("EeumCubeClient envelope rules, streaming, resume, cancel, and regenerate", () => {
+  test("parses unwrapped JSON endpoints and tolerates empty-body 200 mutations", async () => {
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/users/me/terms")) {
+        return Response.json({ agreed: true, agreed_at: "2026-12-16", need_agree: false });
+      }
+      if (url.includes("/users/me/file-usage")) {
+        return Response.json({
+          used_bytes: 128,
+          file_count: 1,
+          quota_bytes: 1073741824,
+          retention_days: 30,
+        });
+      }
+      if (url.includes("/cancel") && init?.method === "POST") {
+        return new Response("", { status: 200 });
+      }
+      if (url.includes("/threads/t1") && init?.method === "DELETE") {
+        return new Response("", { status: 200 });
+      }
+      throw new Error(`Unexpected: ${init?.method ?? "GET"} ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    const terms = await client.getTerms();
+    expect(terms).toEqual({ agreed: true, agreedAt: "2026-12-16", needAgree: false });
+
+    const usage = await client.getFileUsage();
+    expect(usage.usedBytes).toBe(128);
+    expect(usage.quotaBytes).toBe(1073741824);
+
+    await client.cancelThread("t1");
+    await client.deleteThread("t1");
+  });
+
+  test("executes ask SSE stream with headers, progress events, and resumes on base_seq gap", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    let resumeCalls = 0;
+
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/ai/moai/stream?")) {
+        seenHeaders.push(Object.fromEntries(new Headers(init?.headers).entries()));
+        return sseResponse([
+          { event: "thread", data: { thread_id: "th-1" } },
+          {
+            event: "snapshot",
+            data: {
+              seq: 1,
+              status: "running",
+              activity: { code: "understanding" },
+              thread_id: "th-1",
+              item_id: "item1:assistant",
+              aurora: {
+                kind: "checkpoint",
+                cursor: 1,
+                document: {
+                  root: "root",
+                  components: [
+                    { id: "root", component: "Column", children: ["t1"] },
+                    { id: "t1", component: "Text", text: "부분 " },
+                  ],
+                },
+              },
+            },
+          },
+          // Intentional base_seq gap (base_seq: 5 !== 1) triggers resume!
+          {
+            event: "snapshot",
+            data: {
+              seq: 6,
+              base_seq: 5,
+              stream_update: { kind: "delta", removed: [] },
+            },
+          },
+        ]);
+      }
+      if (url.includes("/threads/th-1/stream?")) {
+        resumeCalls += 1;
+        expect(url).toContain("after_seq=1");
+        return sseResponse([
+          {
+            event: "snapshot",
+            data: {
+              seq: 2,
+              base_seq: 1,
+              status: "completed",
+              stream_update: { kind: "delta", removed: ["activity"] },
+              aurora: {
+                kind: "patches",
+                base_cursor: 1,
+                cursor: 2,
+                patches: [{ op: "append_text", id: "t1", text: "완료" }],
+              },
+            },
+          },
+        ]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    const stages: string[] = [];
+    const res = await client.ask(
+      { query: "테스트", optimizationMode: "speed" },
+      {
+        onProgress(stage) {
+          stages.push(stage.code);
+        },
+      },
+    );
+
+    expect(resumeCalls).toBe(1);
+    expect(res.threadId).toBe("th-1");
+    expect(res.itemId).toBe("item1:assistant");
+    expect(res.status).toBe("completed");
+    expect(res.markdown).toBe("부분 완료");
+    expect(stages).toContain("understanding");
+    expect(seenHeaders[0]?.["x-requested-with"]).toBe("XMLHttpRequest");
+    expect(seenHeaders[0]?.["x-ai-expected-user"]).toBe("u_test_1");
+    expect(seenHeaders[0]?.referer).toBe("https://eeumcube.daum.net/moai?w=ai");
+  });
+
+  test("regenerate fetches paired user turn q/turn_seq/file_ids, sends retry_target_item_id, and never sets resend", async () => {
+    let streamBody: Record<string, unknown> | null = null;
+
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), { status: 200 });
+      }
+      if (url.includes("/threads/th-9/items?")) {
+        return Response.json({
+          success: true,
+          data: {
+            thread: { id: "th-9", title: "테스트" },
+            items: [
+              {
+                id: "u1:user",
+                thread_id: "th-9",
+                type: "user_message",
+                turn_seq: 1,
+                content: [{ type: "input_text", text: "첫 질문" }],
+              },
+              {
+                id: "u1:assistant",
+                thread_id: "th-9",
+                type: "assistant_message",
+                turn_seq: 1,
+                user_item_id: "u1:user",
+                content: [{ type: "output_text", text: "첫 답변" }],
+              },
+              {
+                id: "u2:user",
+                thread_id: "th-9",
+                type: "user_message",
+                turn_seq: 2,
+                content: [{ type: "input_text", text: "두 번째 질문" }],
+                attachments: [{ file_id: "file-abc", name: "a.png" }],
+              },
+              {
+                id: "u2:assistant",
+                thread_id: "th-9",
+                type: "assistant_message",
+                turn_seq: 2,
+                user_item_id: "u2:user",
+                content: [{ type: "output_text", text: "두 번째 답변" }],
+              },
+            ],
+            has_more: false,
+            next_before: null,
+          },
+        });
+      }
+      if (url.includes("/ai/moai/stream?")) {
+        streamBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return sseResponse([
+          {
+            event: "thread.item.done",
+            data: {
+              type: "thread.item.done",
+              item: {
+                id: "u2:assistant",
+                type: "assistant_message",
+                content: [{ type: "output_text", text: "재생성 답변" }],
+              },
+            },
+          },
+          { event: "snapshot", data: { seq: 1, status: "completed", thread_id: "th-9" } },
+        ]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    const out = await client.regenerate({
+      threadId: "th-9",
+      retryTargetItemId: "u2:assistant",
+      optimizationMode: "quality",
+    });
+
+    expect(out.markdown).toBe("재생성 답변");
+    expect(streamBody).not.toBeNull();
+    expect(streamBody!.q).toBe("두 번째 질문");
+    expect(streamBody!.turn).toBe(2);
+    expect(streamBody!.thread_id).toBe("th-9");
+    expect(streamBody!.retry_target_item_id).toBe("u2:assistant");
+    expect(streamBody!.file_ids).toEqual(["file-abc"]);
+    expect(streamBody!.optimization_mode).toBe("quality");
+    expect("resend" in streamBody!).toBe(false);
+  });
+
+  test("validates upload extension/count/size before hitting server and omits cookies on gateway calls", async () => {
+    let gatewayCookieHeader: string | null = "unset";
+    let trendCookieHeader: string | null = "unset";
+
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/moai?w=ai")) {
+        return new Response(bootstrapHtml(true, "u_test_1"), {
+          status: 200,
+          headers: { "set-cookie": "__Host-ai_sid=secret; Path=/; Secure; HttpOnly" },
+        });
+      }
+      if (url.includes("/ai/moai/file/ticket")) {
+        return Response.json({
+          items: [{ file_id: "fid-1", token: "tok-1", gateway_ticket: "gw-1" }],
+        });
+      }
+      if (url.startsWith("https://gateway.daum.net/media/moai-artifacts/")) {
+        const h = new Headers(init?.headers);
+        gatewayCookieHeader = h.get("cookie");
+        expect(h.get("authorization")).toBe("Bearer gw-1");
+        expect(h.get("x-artifact-token")).toBe("tok-1");
+        return Response.json({
+          file_id: "fid-1",
+          version: 1,
+          filename: "img.png",
+          size: 4,
+          content_type: "image/png",
+          created_at: "2026-12-16T00:00:00Z",
+        });
+      }
+      if (url.includes("/ai/moai/trend/ticket")) {
+        return Response.json({ ticket: "trend-jwt", expires_in: 60 });
+      }
+      if (url.startsWith("https://gateway.daum.net/realtime-trend/")) {
+        const h = new Headers(init?.headers);
+        trendCookieHeader = h.get("cookie");
+        expect(h.get("authorization")).toBe("Bearer trend-jwt");
+        return Response.json({
+          createdAt: "2026-12-16T01:00:00+09:00",
+          updatedAt: "2026-12-16T01:00:00+09:00",
+          data: [{ id: "1", keyword: "테스트 이슈", rank: 1, displayRank: 1, category: "사회" }],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const client = new EeumCubeClient({
+      fetchImpl,
+      sessionStore: new MemorySessionStore(),
+      config: resolveConfig(),
+    });
+
+    await expect(
+      client.uploadFiles([{ filename: "bad.txt", data: new Uint8Array([1, 2, 3]) }]),
+    ).rejects.toBeInstanceOf(EeumCubeApiError);
+
+    const uploaded = await client.uploadFiles([
+      { filename: "img.png", data: new Uint8Array([1, 2, 3, 4]) },
+    ]);
+    expect(uploaded[0]?.fileId).toBe("fid-1");
+    expect(gatewayCookieHeader).toBeNull();
+
+    const trends = await client.getTrends();
+    expect(trends.keywords[0]?.keyword).toBe("테스트 이슈");
+    expect(trendCookieHeader).toBeNull();
+  });
+});
