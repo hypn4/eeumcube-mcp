@@ -44,6 +44,66 @@ describe("Streamable HTTP MCP transport", () => {
     await expect(
       startHttpServer(client, config, { host: "0.0.0.0", port: 0, allowRemote: true }),
     ).rejects.toThrow(/auth-token/i);
+
+    // allowRemote=true even on 127.0.0.1 must also require authToken so Origin bypass is never unauthenticated
+    await expect(
+      startHttpServer(client, config, { host: "127.0.0.1", port: 0, allowRemote: true }),
+    ).rejects.toThrow(/auth-token/i);
+  });
+
+  test("rejects non-loopback Host headers (DNS rebinding), malformed Host (400), allows IPv6 [::1] Origin, and returns 413 over maxBodyBytes", async () => {
+    const client = makeTestClient();
+    const config = resolveConfig();
+    const server = await startHttpServer(client, config, {
+      host: "127.0.0.1",
+      port: 0,
+      maxBodyBytes: 1024,
+    });
+
+    try {
+      // DNS rebinding Host header -> 403
+      const rebind = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          host: "evil.example.com:3100",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      expect(rebind.status).toBe(403);
+
+      // Malformed Host header -> 400 (not 500)
+      const badHost = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          host: "bad host ::::",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      });
+      expect(badHost.status).toBe(400);
+
+      // IPv6 loopback Origin must NOT be rejected with 403
+      const ipv6Origin = await fetch(server.url, {
+        method: "POST",
+        headers: {
+          origin: "http://[::1]:3100",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      expect(ipv6Origin.status).not.toBe(403);
+
+      // Oversized body -> 413 Payload Too Large
+      const tooBig = await fetch(server.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pad: "x".repeat(2048) }),
+      });
+      expect(tooBig.status).toBe(413);
+    } finally {
+      await server.close();
+    }
   });
 
   test("enforces bearer auth token and Origin checks and completes Streamable HTTP MCP round-trip", async () => {

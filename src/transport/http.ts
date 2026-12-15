@@ -14,6 +14,7 @@ export interface HttpServerOptions {
   allowRemote?: boolean;
   authToken?: string;
   sessionIdleTtlMs?: number;
+  maxBodyBytes?: number;
 }
 
 export interface RunningHttpServer {
@@ -30,9 +31,20 @@ interface HttpSessionEntry {
   lastActiveMs: number;
 }
 
+const DEFAULT_MAX_BODY_BYTES = 20 * 1024 * 1024;
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Request body exceeds limit (${maxBytes} bytes)`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
-  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+  const unwrapped =
+    normalized.startsWith("[") && normalized.endsWith("]") ? normalized.slice(1, -1) : normalized;
+  return unwrapped === "127.0.0.1" || unwrapped === "localhost" || unwrapped === "::1";
 }
 
 function isLoopbackOrigin(originHeader: string): boolean {
@@ -41,6 +53,25 @@ function isLoopbackOrigin(originHeader: string): boolean {
     return isLoopbackHost(parsed.hostname);
   } catch {
     return false;
+  }
+}
+
+function parseHostHeader(hostHeader: string | undefined): string | null {
+  if (!hostHeader?.trim()) return null;
+  try {
+    const parsed = new URL(`http://${hostHeader.trim()}`);
+    if (
+      parsed.pathname !== "/" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    return parsed.hostname;
+  } catch {
+    return null;
   }
 }
 
@@ -53,14 +84,17 @@ function bearerMatches(authHeader: string | undefined, expectedToken: string): b
   return timingSafeEqual(a, b);
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_MAX_BODY_BYTES,
+): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
-      throw new Error("Request body too large");
+      throw new PayloadTooLargeError(maxBytes);
     }
     chunks.push(buf);
   }
@@ -84,6 +118,7 @@ export async function startHttpServer(
   const port = options.port ?? 3100;
   const allowRemote = options.allowRemote ?? false;
   const authToken = options.authToken?.trim() || undefined;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const isRemote = !isLoopbackHost(host);
 
   if (isRemote && !allowRemote) {
@@ -91,9 +126,9 @@ export async function startHttpServer(
       `Refusing to bind Streamable HTTP to non-loopback host "${host}" without --allow-remote.`,
     );
   }
-  if (isRemote && !authToken) {
+  if ((isRemote || allowRemote) && !authToken) {
     throw new Error(
-      `Refusing to bind Streamable HTTP to non-loopback host "${host}" without --auth-token (or EEUMCUBE_MCP_AUTH_TOKEN).`,
+      `Refusing to enable remote Streamable HTTP mode ("${host}") without --auth-token (or EEUMCUBE_MCP_AUTH_TOKEN).`,
     );
   }
 
@@ -114,7 +149,19 @@ export async function startHttpServer(
 
   const httpServer = createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      const parsedHost = parseHostHeader(req.headers.host);
+      if (!parsedHost) {
+        sendJson(res, 400, { error: "Missing or malformed Host header" });
+        return;
+      }
+
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(req.url ?? "/", `http://${req.headers.host}`);
+      } catch {
+        sendJson(res, 400, { error: "Malformed request URL" });
+        return;
+      }
 
       if (reqUrl.pathname === "/healthz" && req.method === "GET") {
         sendJson(res, 200, {
@@ -131,7 +178,12 @@ export async function startHttpServer(
         return;
       }
 
-      // Origin validation (DNS rebinding & cross-site protection)
+      // Host & Origin validation (DNS rebinding & cross-site protection)
+      if (!allowRemote && !isLoopbackHost(parsedHost)) {
+        sendJson(res, 403, { error: "Forbidden host" });
+        return;
+      }
+
       const originHeader = req.headers.origin;
       if (originHeader && !allowRemote && !isLoopbackOrigin(originHeader)) {
         sendJson(res, 403, { error: "Forbidden origin" });
@@ -150,8 +202,12 @@ export async function startHttpServer(
       if (req.method === "POST") {
         let parsedBody: unknown;
         try {
-          parsedBody = await readJsonBody(req);
+          parsedBody = await readJsonBody(req, maxBodyBytes);
         } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(res, 413, { error: err.message });
+            return;
+          }
           sendJson(res, 400, {
             jsonrpc: "2.0",
             error: {
